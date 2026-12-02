@@ -103,8 +103,11 @@ releases the SDK works against:
   which a public gateway needs. That floor covers a public client alone: a
   loopback client speaks the pending-key capability API and takes no token,
   which only decdn releases after 0.3.1 carry, so against 0.3.0 or 0.3.1 every
-  loopback request fails with `HTTP` (the gateway's 401). The floor rises to the
-  first release that carries the API before the SDK's next release.
+  loopback request fails with `HTTP` (the gateway's 401). A public client's
+  bundle or entry request with a namespace hint also needs a release after
+  0.3.1: the SDK asks for the one-label site host `<ns>-<hash32>.<host>`, which
+  0.3.0 and 0.3.1 answer with 403. The floor rises to the first release that
+  carries both before the SDK's next release.
 - `harness-floor` is the first decdn release whose e2e harness runs this SDK's
   contract suite ([CONTRIBUTING.md](CONTRIBUTING.md#the-contract-suite-fake-and-real-gateway)).
   It is empty until that release exists: the released-gateway run starts with

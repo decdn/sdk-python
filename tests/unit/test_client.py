@@ -424,7 +424,7 @@ async def test_fetches_an_entry_by_its_hash_when_its_site_serves_it_as(flavour: 
     entry = entry_of(bundle, "a.txt")
     assert paths(fake) == [
         f"GET decdn.test/{bundle.hash}?ns=9",
-        f"GET 9.{hash_to_base32(bundle.hash)}.decdn.test/a.txt",
+        f"GET 9-{hash_to_base32(bundle.hash)}.decdn.test/a.txt",
         f"GET decdn.test/{entry.hash}?ns=9",
     ]
 
@@ -525,7 +525,7 @@ async def test_resolves_an_entry_to_its_hash_and_urls(flavour: Driver) -> None:
         kind="entry",
         hash=bundle.hash,
         entry=ManifestEntry(path="a.txt", hash=entry.hash, size=3),
-        site_url=f"http://9.{hash_to_base32(bundle.hash)}.decdn.test/a.txt",
+        site_url=f"http://9-{hash_to_base32(bundle.hash)}.decdn.test/a.txt",
         bare_url=f"http://decdn.test/{bundle.hash}/a.txt?ns=9",
     )
     await rejects(c.resolve(f"decdn:{bundle.hash}/nope"), "NOT_FOUND")
@@ -537,8 +537,13 @@ async def test_builds_site_and_namespace_urls(flavour: Driver) -> None:
     assert await c.site_url(f"decdn:{h}/") == f"https://{hash_to_base32(h)}.decdn.link/"
     assert (
         await c.site_url(f"decdn:{h}/my%20dir/x.txt?ns=4")
-        == f"https://4.{hash_to_base32(h)}.decdn.link/my%20dir/x.txt"
+        == f"https://4-{hash_to_base32(h)}.decdn.link/my%20dir/x.txt"
     )
+    assert (
+        await c.site_url(f"decdn:{h}/?ns=9999999999") == f"https://9999999999-{hash_to_base32(h)}.decdn.link/"
+    )
+    # No DNS label holds a longer hint next to the hash.
+    await rejects(c.site_url(f"decdn:{h}/?ns=10000000000"), "CONFIG")
     assert await c.namespace_url(42) == "https://42.decdn.link/"
     await rejects(c.namespace_url(0), "CONFIG")
     await rejects(c.site_url(f"decdn:{h}"), "CONFIG")

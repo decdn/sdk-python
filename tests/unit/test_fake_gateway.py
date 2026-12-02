@@ -80,7 +80,7 @@ def test_public_bundle_redirects_to_site() -> None:
         assert r.status_code == 302
         assert r.headers["location"] == f"http://{label}.decdn.test/"
         r = c.get(f"{fake.url}/{m.hash}/a%20b.txt?ns=7")
-        assert r.headers["location"] == f"http://7.{label}.decdn.test/a%20b.txt"
+        assert r.headers["location"] == f"http://7-{label}.decdn.test/a%20b.txt"
         assert c.get(f"{fake.url}/{m.hash}/", follow_redirects=True).text == "<p>hi</p>"
 
 
@@ -209,7 +209,12 @@ def test_navigation_of_a_decdn_bundle_redirects_to_its_site() -> None:
     with client(fake) as c:
         for mode in ({}, {"sec-fetch-mode": "navigate"}):
             r = c.get(f"{site}/_decdn/{m.hash}/docs/?ns=7", headers=mode)
-            assert (r.status_code, r.headers["location"]) == (302, f"http://7.{label}.decdn.test/docs/")
+            assert (r.status_code, r.headers["location"]) == (302, f"http://7-{label}.decdn.test/docs/")
+        long = c.get(f"{site}/_decdn/{m.hash}/docs/?ns=10000000000")
+        assert (long.status_code, long.text) == (
+            400,
+            "a site host carries a namespace hint of at most 10 digits\n",
+        )
         r = c.get(f"{site}/_decdn/{m.hash}/docs")
         assert (r.status_code, r.headers["location"]) == (302, f"{site}/docs")
 
@@ -222,7 +227,7 @@ def test_head_of_a_decdn_directory_redirects_to_its_site_at_no_pull() -> None:
     site = f"http://{label}.decdn.test"
     with client(fake) as c:
         r = c.head(f"{site}/_decdn/{m.hash}/docs/?ns=7")
-        assert (r.status_code, r.headers["location"]) == (302, f"http://7.{label}.decdn.test/docs/")
+        assert (r.status_code, r.headers["location"]) == (302, f"http://7-{label}.decdn.test/docs/")
         entry = c.head(f"{site}/_decdn/{m.hash}/a.txt")
         assert (entry.status_code, entry.headers["location"]) == (302, f"{site}/a.txt")
 
@@ -267,7 +272,7 @@ def test_loopback_browser_header_gate() -> None:
                 r = c.get(url, headers=browser)
                 assert (r.status_code, r.text) == (403, f"{NO_FETCH_SITE}\n"), url
         # The gateway's own origins pass: its bare host, its sites and their namespaced spellings.
-        for own in (fake.url, "http://localhost:8484", site, f"http://7.{site[len('http://') :]}"):
+        for own in (fake.url, "http://localhost:8484", site, f"http://7-{site[len('http://') :]}"):
             r = c.get(f"{fake.url}/{h}", headers={"origin": own, "sec-fetch-site": "same-site"})
             assert r.status_code == 200, own
         for other in ("http://localhost:9999", "https://127.0.0.1:8484", "null", f"http://x.{site[7:]}"):
@@ -370,7 +375,7 @@ def test_public_pays_with_a_scoped_capability_only_where_its_pointer_serves() ->
             f"http://7.decdn.test/_decdn/{other}",
             f"{fake.url}/{other}",
             f"http://{label}.decdn.test/a.txt",
-            f"http://7.{label}.decdn.test/a.txt",
+            f"http://7-{label}.decdn.test/a.txt",
         ):
             assert c.get(url, headers=page).status_code == 503, url
 

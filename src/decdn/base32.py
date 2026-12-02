@@ -52,3 +52,24 @@ def base32_to_hash(label: str) -> str | None:
     if buffer != 0:
         return None
     return to_hex(bytes(out))
+
+
+MAX_HINT = 9_999_999_999
+"""The largest namespace hint a site label carries.
+
+A hint of 10 digits, a `-` and the 52-character hash fill the 63-character DNS label limit.
+"""
+
+
+def site_label(hash: str, namespace: int | None = None) -> str:
+    """Return a bundle's site label, `[<ns>-]<hash32>`.
+
+    One DNS label, so one wildcard certificate covers every site. Raise `CONFIG` for a hint above
+    `MAX_HINT`, which no label holds.
+    """
+    label = hash_to_base32(hash)
+    if namespace is None:
+        return label
+    if namespace > MAX_HINT:
+        raise DecdnError("CONFIG", "a site host carries a namespace hint of at most 10 digits")
+    return f"{namespace}-{label}"

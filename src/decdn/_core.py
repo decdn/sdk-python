@@ -17,7 +17,7 @@ import httpx
 from decdn._hex import is_hash
 from decdn._mime import rewritten, site_type
 from decdn._verify import GuardOptions
-from decdn.base32 import hash_to_base32
+from decdn.base32 import site_label
 from decdn.errors import DecdnError
 from decdn.manifest import BundleManifest, ManifestEntry
 from decdn.pointer import PointerDomain
@@ -194,8 +194,7 @@ class Core:
         u = parse(uri)
         if u.kind == "blob":
             raise config("a blob has no site: only a bundle or an entry does")
-        label = hash_to_base32(u.hash)
-        host = label if u.namespace is None else f"{u.namespace}.{label}"
+        host = site_label(u.hash, u.namespace)
         path = tail(DecdnUri(hash=u.hash, kind=u.kind, path=u.path))
         if self.context == "loopback":
             port = self.port if self.port is not None else 443 if self.scheme == "https" else 80

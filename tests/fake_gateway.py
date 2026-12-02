@@ -70,6 +70,19 @@ ACTIVE = (
 _EXT = re.compile(r"\.([^./]+)\Z")
 _RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)")
 _NAMESPACE = re.compile(r"[1-9][0-9]*")
+_SITE_LABEL = re.compile(r"(?:([1-9][0-9]{0,9})-)?([a-z2-7]{52})")
+_MAX_HINT = 9_999_999_999
+
+
+def _parse_site_label(label: str) -> tuple[str, int | None] | None:
+    """The bundle and namespace hint a canonical `[<ns>-]<hash32>` site label names."""
+    m = _SITE_LABEL.fullmatch(label)
+    hash_ = None if m is None else base32_to_hash(m[2])
+    if m is None or hash_ is None:
+        return None
+    return hash_, None if m[1] is None else int(m[1])
+
+
 _POINTER_BODY = re.compile(
     r'\s*\{\s*"namespace"\s*:\s*([0-9]+)\s*,\s*"root"\s*:\s*"0x([0-9a-fA-F]{64})"\s*,'
     r'\s*"seq"\s*:\s*([0-9]+)\s*,\s*"signature"\s*:\s*"(0x[0-9a-fA-F]*)"\s*\}\s*'
@@ -399,17 +412,16 @@ class FakeGateway:
         bare = host == self.host or (self.mode == "loopback" and host == f"localhost:{suffix.split(':')[1]}")
         site: _SiteRef | None = None
         if labels is not None:
-            parts = labels.split(".")
-            hash_ = base32_to_hash(parts[-1]) if len(parts) <= 2 else None
-            ns = parts[0] if len(parts) == 2 or (len(parts) == 1 and hash_ is None) else None
-            ns_ok = ns is None or _NAMESPACE.fullmatch(ns) is not None
-            if hash_ is not None and ns_ok:
-                site = _SiteRef(hash_) if ns is None else _SiteRef(hash_, namespace=int(ns))
-            elif self.mode == "public" and len(parts) == 1 and ns is not None and ns_ok:
-                root = self.pointers.get(int(ns))
+            parsed = _parse_site_label(labels)
+            if parsed is not None:
+                hash_, hint = parsed
+                site = _SiteRef(hash_) if hint is None else _SiteRef(hash_, namespace=hint)
+            elif self.mode == "public" and _NAMESPACE.fullmatch(labels) is not None:
+                ns = int(labels)
+                root = self.pointers.get(ns)
                 if root is None:
                     return _text(404, f"namespace {ns} has no pointer on this gateway\n")
-                site = _SiteRef(root, namespace=int(ns), pointer=int(ns))
+                site = _SiteRef(root, namespace=ns, pointer=ns)
         if site is None and not bare:
             return _text(403, "unknown Host\n")
         if self.mode == "loopback":
@@ -434,9 +446,7 @@ class FakeGateway:
         suffix = f".localhost:{port}"
         if not host.endswith(suffix):
             return False
-        parts = host[: -len(suffix)].split(".")
-        ns_ok = len(parts) == 1 or (len(parts) == 2 and _NAMESPACE.fullmatch(parts[0]) is not None)
-        return ns_ok and base32_to_hash(parts[-1]) is not None
+        return _parse_site_label(host[: -len(suffix)]) is not None
 
     def _gate(self, req: httpx.Request) -> httpx.Response | None:
         """The loopback browser-header gate every request passes: `None` to go on, else the 403.
@@ -546,7 +556,7 @@ class FakeGateway:
         # and serves anything else on the bare host.
         navigate = req.headers.get("sec-fetch-mode") == "navigate"
         if uri.kind != "blob" and (self.mode == "public" or navigate):
-            return _response(302, None, {"location": self._site_location(uri)})
+            return self._to_site(uri)
         if req.method == "HEAD":
             return self._head_blob(uri)
         return self._serve(uri, "bare", req.headers.get("range"))
@@ -694,19 +704,22 @@ class FakeGateway:
             {"content-type": "application/json"},
         )
 
-    def _site_location(self, uri: DecdnUri, directory: bool = False) -> str:
-        """The URL of bundle or entry `uri` on its site, at its entry path.
+    def _to_site(self, uri: DecdnUri, directory: bool = False) -> httpx.Response:
+        """A redirect to bundle or entry `uri` on its site, at its entry path.
 
         With `directory`, `uri` names a directory's `index.html` (as `_directory_index` reads it),
-        and the URL drops `index.html` to name the directory itself.
+        and the URL drops `index.html` to name the directory itself. A namespace hint that no site
+        label holds gets 400.
         """
+        if uri.namespace is not None and uri.namespace > _MAX_HINT:
+            return _text(400, "a site host carries a namespace hint of at most 10 digits\n")
         label = hash_to_base32(uri.hash)
         suffix = self._suffix
-        host = f"{label}.{suffix}" if uri.namespace is None else f"{uri.namespace}.{label}.{suffix}"
+        host = f"{label}.{suffix}" if uri.namespace is None else f"{uri.namespace}-{label}.{suffix}"
         path = format_uri(DecdnUri(hash=uri.hash, kind=uri.kind, path=uri.path))[len("decdn:") + 64 :]
         if directory and path.endswith("/index.html"):
             path = path.removesuffix("index.html")
-        return f"http://{host}{path}"
+        return _response(302, None, {"location": f"http://{host}{path}"})
 
     def _site(self, req: httpx.Request, path: str, search: str, site: _SiteRef) -> httpx.Response:
         if path in API or path == "/_pointer":
@@ -743,7 +756,7 @@ class FakeGateway:
             if uri.kind != "blob" and (req.method == "HEAD" or navigation):
                 # A HEAD or a navigation of a bundle or an entry redirects to its site, without
                 # reading the manifest or paying for anything.
-                response = _response(302, None, {"location": self._site_location(uri, directory)})
+                response = self._to_site(uri, directory)
             elif req.method == "HEAD":
                 response = self._head_blob(uri, pointer)
             else:

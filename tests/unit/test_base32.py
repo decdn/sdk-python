@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from decdn.base32 import base32_to_hash, hash_to_base32
+from decdn.base32 import MAX_HINT, base32_to_hash, hash_to_base32, site_label
 from decdn.errors import DecdnError
 
 EMPTY = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
@@ -41,3 +41,14 @@ def test_hash_to_base32_rejects_a_non_hash() -> None:
     with pytest.raises(DecdnError) as info:
         hash_to_base32("nope")
     assert info.value.code == "BAD_URI"
+
+
+def test_a_site_label_carries_a_namespace_hint_of_up_to_10_digits() -> None:
+    label = hash_to_base32(ABC)
+    assert site_label(ABC) == label
+    assert site_label(ABC, 7) == f"7-{label}"
+    # The longest hint fills the 63-character DNS label limit.
+    assert len(site_label(ABC, MAX_HINT)) == 63
+    with pytest.raises(DecdnError) as info:
+        site_label(ABC, MAX_HINT + 1)
+    assert info.value.code == "CONFIG"

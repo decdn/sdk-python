@@ -5,11 +5,11 @@ import json
 import httpx
 import pytest
 
+from decdn.capability import encode_capability
 from decdn.loopback import Delegate, NamespaceScope, RegisteredCapability, Registration
 from tests.conftest import fixture_json
 from tests.fake_gateway import FakeGateway
 from tests.support.flavour import Driver, rejects
-from tests.support.postcard import encode_capability
 
 pytestmark = pytest.mark.anyio
 

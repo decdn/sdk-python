@@ -1,4 +1,5 @@
 import json
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,14 @@ import pytest
 from tests.support.flavour import FLAVOURS, Driver
 
 _FIXTURES = Path(__file__).parent / "fixtures"
+# eth-account imports py_ecc, which raises the interpreter's recursion limit to 100000 for the
+# whole process. At that limit a deeply nested JSON body overflows the C stack instead of
+# raising `RecursionError`, so the run restores the limit once every test module is imported.
+_RECURSION_LIMIT = sys.getrecursionlimit()
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    sys.setrecursionlimit(_RECURSION_LIMIT)
 
 
 def fixture_json(name: str) -> dict[str, Any]:

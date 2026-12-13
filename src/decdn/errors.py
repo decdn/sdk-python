@@ -29,7 +29,9 @@ ErrorCode = Literal[
     "TRUNCATED",
     # A bundle manifest that does not parse.
     "MALFORMED_MANIFEST",
-    # A `dcap1:` capability token that does not decode.
+    # A `dcap1:` capability token that does not decode (a wrong prefix, non-canonical
+    # base64url, not 133 bytes, a `v` other than 27 or 28, or a high `s`), or grant terms
+    # `encode_capability` cannot write.
     "BAD_CAPABILITY",
     # The gateway could not be reached.
     "NETWORK",

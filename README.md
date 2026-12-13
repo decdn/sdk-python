@@ -208,6 +208,63 @@ The SDK does not start the gateway. Run it yourself (`decdn gateway`, or the
 (`127.0.0.0/8` or `::1`), opens a loopback client; a public gateway you run locally needs another host name,
 such as `decdn.localhost`.
 
+### Minting a capability
+
+A publisher backend mints a `dcap1:` token itself: it signs the grant with the
+pool owner's key as EIP-712 typed data
+`Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)`
+under the domain `PaymentPool`, version `1`, the chain id, and the PaymentPool
+as the verifying contract, then packs the terms and the signature with
+`encode_capability`:
+
+```python
+from eth_account import Account
+from eth_account.messages import encode_typed_data
+
+from decdn import encode_capability
+
+message = encode_typed_data(
+    full_message={
+        "types": {
+            "EIP712Domain": [
+                {"name": "name", "type": "string"},
+                {"name": "version", "type": "string"},
+                {"name": "chainId", "type": "uint256"},
+                {"name": "verifyingContract", "type": "address"},
+            ],
+            "Capability": [
+                {"name": "signer", "type": "address"},
+                {"name": "spendingCap", "type": "uint256"},
+                {"name": "poolId", "type": "bytes32"},
+                {"name": "expiry", "type": "uint64"},
+            ],
+        },
+        "primaryType": "Capability",
+        "domain": {
+            "name": "PaymentPool",
+            "version": "1",
+            "chainId": chain_id,
+            "verifyingContract": payment_pool,
+        },
+        "message": {
+            "signer": delegate,
+            "spendingCap": cap,
+            "poolId": bytes.fromhex(pool_id[2:]),
+            "expiry": expiry,
+        },
+    }
+)
+signature = Account.sign_message(message, owner_key).signature
+token = encode_capability(pool_id, delegate, cap, expiry, bytes(signature))
+```
+
+The token is `dcap1:` and 178 base64url characters: the 133 bytes poolId (32),
+signer (20), spendingCap and expiry (each a big-endian u64) and the signature
+`r‖s‖v` (65), as [ADR 003](https://github.com/decdn/decdn/blob/main/adr/003-payments.md)
+specifies. `encode_capability` takes `v` as 0, 1, 27 or 28 and a high `s`, and
+writes the one canonical form: `v` 27 or 28 and a low `s`. `parse_capability`
+accepts that form only, and trims nothing.
+
 ## Verification
 
 `get` takes `verify="auto" | True | False` (default `"auto"`, or the client's
@@ -250,7 +307,7 @@ Every failure is a `DecdnError` with a stable `code`:
 | `HASH_MISMATCH`         | The bytes do not hash to the hash that names them                                                   |
 | `TRUNCATED`             | The body is shorter or longer than declared, or the stream failed                                   |
 | `MALFORMED_MANIFEST`    | A bundle manifest that does not parse                                                               |
-| `BAD_CAPABILITY`        | A `dcap1:` token that does not decode                                                               |
+| `BAD_CAPABILITY`        | A `dcap1:` token that does not decode, or grant terms `encode_capability` cannot pack               |
 | `NETWORK`               | The gateway could not be reached                                                                    |
 | `CONFIG`                | The client is not set up for the call, or the call cannot be honoured as asked                      |
 | `HTTP`                  | A status the gateway contract does not name                                                         |
@@ -326,6 +383,7 @@ are the deployment the gateway verifies against.
 | `hash_to_base32`, `base32_to_hash`                                                      | A hash to and from its site label                                                                                                                                             |
 | `blake3_hex`, `create_blake3`                                                           | BLAKE3, one-shot and incremental                                                                                                                                              |
 | `parse_manifest`, `parse_capability`                                                    | Decodes a v1 bundle manifest, checking its hash when given one; decodes a `dcap1:` token without checking its signature                                                       |
+| `encode_capability`                                                                     | Packs a capability grant and its owner's EIP-712 signature into a canonical `dcap1:` token ([Minting a capability](#minting-a-capability))                                   |
 | `DecdnError`                                                                            | Every failure, with a stable `code` ([Errors](#errors))                                                                                                                       |
 
 Namespaces, sequence numbers, caps and expiries are `int`.

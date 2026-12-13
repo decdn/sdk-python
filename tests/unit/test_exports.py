@@ -12,6 +12,7 @@ EXPECTED = [
     "hash_to_base32",
     # capability
     "Capability",
+    "encode_capability",
     "parse_capability",
     # client
     "AsyncClient",

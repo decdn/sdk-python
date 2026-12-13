@@ -1,20 +1,36 @@
-"""`dcap1:` capability tokens, as the Rust encoder writes them.
+"""`dcap1:` capability tokens: a pool owner's signed spending grant, in its fixed layout.
 
-The encoder is
-https://github.com/decdn/decdn/blob/main/crates/incentive/src/capability_grant.rs. A token
-is `dcap1:` + base64url (no padding) of the postcard encoding of
-`{pool_id: [u8;32], signer: [u8;20], spending_cap: u64, expiry: u64,
-owner_signature: Vec<u8>}`. Postcard writes a byte string as a varint length and the
-bytes, and an integer as a LEB128 varint.
+ADR 003 (https://github.com/decdn/decdn/blob/main/adr/003-payments.md) specifies the token.
+It is the 6 ASCII bytes `dcap1:`, then exactly 178 base64url characters (RFC 4648 §5, no
+padding) that decode to exactly 133 bytes:
+
+    offset  len  field
+         0   32  poolId       raw bytes32
+        32   20  signer       raw address
+        52    8  spendingCap  u64 big-endian, micro-USDC
+        60    8  expiry       u64 big-endian, Unix seconds
+        68   65  signature    r (32) ‖ s (32) ‖ v (1)
+
+The signature is the owner's EIP-712 signature over
+`Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)` under the
+`PaymentPool` domain. `parse_capability` is strict, so a grant has exactly one token: it
+takes no padding, whitespace or other character, no non-zero trailing bits, no other
+length, a `v` of 27 or 28 only and a low `s` only, and it trims nothing.
+`encode_capability` is lenient: it takes `v` as 0, 1, 27 or 28, and a high `s`, and writes
+the one token the parser accepts.
 """
 
 from dataclasses import dataclass
 
-from decdn._hex import to_hex
+from decdn._hex import from_hex, to_hex
 from decdn.errors import DecdnError
 
 _PREFIX = "dcap1:"
 _B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+_TOKEN_BYTES = 133
+_U64_MAX = (1 << 64) - 1
+# The order of secp256k1.
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 
 
 @dataclass(frozen=True)
@@ -30,15 +46,11 @@ class Capability:
     expiry: int
     """Unix-seconds expiry."""
     owner_signature: str
-    """The owner's raw EIP-712 signature, `0x` + hex."""
+    """The owner's EIP-712 signature, `0x` + 130 hex: `r‖s‖v` with a low `s` and `v` 27 or 28."""
 
 
 def _bad(message: str) -> DecdnError:
     return DecdnError("BAD_CAPABILITY", message)
-
-
-def _truncated() -> DecdnError:
-    return _bad("capability token payload is malformed (truncated or corrupt)")
 
 
 def _from_base64url(body: str) -> bytes:
@@ -59,51 +71,86 @@ def _from_base64url(body: str) -> bytes:
     return bytes(out)
 
 
-class _Reader:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-        self._at = 0
-
-    def varint(self) -> int:
-        value = 0
-        for shift in range(0, 70, 7):
-            if self._at >= len(self._data):
-                raise _truncated()
-            b = self._data[self._at]
-            self._at += 1
-            value |= (b & 0x7F) << shift
-            if b & 0x80 == 0:
-                if value >= 1 << 64:
-                    raise _truncated()
-                return value
-        raise _truncated()
-
-    def bytes_of(self, length: int | None = None) -> bytes:
-        n = self.varint()
-        if length is not None and n != length:
-            raise _truncated()
-        if self._at + n > len(self._data):
-            raise _truncated()
-        out = self._data[self._at : self._at + n]
-        self._at += n
-        return out
-
-    def done(self) -> bool:
-        return self._at == len(self._data)
+def _to_base64url(data: bytes) -> str:
+    out: list[str] = []
+    for i in range(0, len(data), 3):
+        chunk = data[i : i + 3]
+        n = int.from_bytes(chunk + bytes(3 - len(chunk)), "big")
+        out.extend(_B64URL[(n >> shift) & 0x3F] for shift in (18, 12, 6, 0)[: len(chunk) + 1])
+    return "".join(out)
 
 
 def parse_capability(token: str) -> Capability:
-    """Decode a `dcap1:` token. Raises `BAD_CAPABILITY` for anything else."""
+    """Decode a `dcap1:` token without checking its signature.
+
+    Raises `BAD_CAPABILITY` for a wrong prefix, a body that is not canonical base64url, a body
+    that is not 133 bytes, a `v` other than 27 or 28, or a high `s`.
+    """
     if not token.startswith(_PREFIX):
         raise _bad("not a dcap1 capability token (missing the `dcap1:` prefix)")
-    r = _Reader(_from_base64url(token[len(_PREFIX) :]))
-    capability = Capability(
-        pool_id=f"0x{to_hex(r.bytes_of(32))}",
-        signer=f"0x{to_hex(r.bytes_of(20))}",
-        spending_cap=r.varint(),
-        expiry=r.varint(),
-        owner_signature=f"0x{to_hex(r.bytes_of())}",
+    data = _from_base64url(token[len(_PREFIX) :])
+    if len(data) != _TOKEN_BYTES:
+        raise _bad(f"capability token payload is {len(data)} bytes, not {_TOKEN_BYTES}")
+    v = data[132]
+    if v not in (27, 28):
+        raise _bad(f"capability token signature has v = {v}, not 27 or 28")
+    if int.from_bytes(data[100:132], "big") > _N // 2:
+        raise _bad("capability token signature has a high s")
+    return Capability(
+        pool_id=f"0x{to_hex(data[0:32])}",
+        signer=f"0x{to_hex(data[32:52])}",
+        spending_cap=int.from_bytes(data[52:60], "big"),
+        expiry=int.from_bytes(data[60:68], "big"),
+        owner_signature=f"0x{to_hex(data[68:133])}",
     )
-    if not r.done():
-        raise _truncated()
-    return capability
+
+
+def _fixed(text: str, length: int, what: str) -> bytes:
+    data = from_hex(text.removeprefix("0x"))
+    if data is None or len(data) != length:
+        raise _bad(f"{what} is not {length} bytes of hex: {text!r}")
+    return data
+
+
+def _u64(value: int, what: str) -> bytes:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _U64_MAX:
+        raise _bad(f"{what} is not a u64: {value!r}")
+    return value.to_bytes(8, "big")
+
+
+def _canonical(signature: bytes | str) -> bytes:
+    raw = signature if isinstance(signature, bytes) else _fixed(signature, 65, "owner_signature")
+    if len(raw) != 65:
+        raise _bad(f"owner_signature is {len(raw)} bytes, not 65")
+    v = raw[64]
+    if v not in (0, 1, 27, 28):
+        raise _bad(f"owner_signature has v = {v}, not 0, 1, 27 or 28")
+    parity = v % 27
+    s = int.from_bytes(raw[32:64], "big")
+    if not 0 < s < _N:
+        raise _bad("owner_signature has an s outside 1..n-1")
+    if s > _N // 2:
+        s = _N - s
+        parity ^= 1
+    return raw[:32] + s.to_bytes(32, "big") + bytes([27 + parity])
+
+
+def encode_capability(
+    pool_id: str, signer: str, spending_cap: int, expiry: int, owner_signature: bytes | str
+) -> str:
+    """Return the `dcap1:` token of a grant.
+
+    `pool_id` (32 bytes) and `signer` (20 bytes) are hex, with or without `0x`.
+    `owner_signature` is the owner's 65-byte `r‖s‖v` EIP-712 signature over the grant, as
+    bytes or hex. `v` may be 0, 1, 27 or 28; the token carries 27 or 28. A high `s` is
+    written as `n − s` with `v` flipped. The signature is not checked against the terms.
+    Raises `BAD_CAPABILITY` for a value that does not fit the layout.
+    """
+    data = (
+        _fixed(pool_id, 32, "pool_id")
+        + _fixed(signer, 20, "signer")
+        + _u64(spending_cap, "spending_cap")
+        + _u64(expiry, "expiry")
+        + _canonical(owner_signature)
+    )
+    return _PREFIX + _to_base64url(data)

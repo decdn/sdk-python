@@ -13,10 +13,12 @@ padding) that decode to exactly 133 bytes:
 
 The signature is the owner's EIP-712 signature over
 `Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)` under the
-`PaymentPool` domain. `parse_capability` is strict, so a grant has exactly one token: it
-takes no padding, whitespace or other character, no non-zero trailing bits, no other
-length, a `v` of 27 or 28 only and a low `s` only, and it trims nothing.
-`encode_capability` is lenient: it takes `v` as 0, 1, 27 or 28, and a high `s`, and writes
+domain `{name: "PaymentPool", version: "1", chainId, verifyingContract: PaymentPool}`.
+
+`parse_capability` is strict, so a grant has exactly one token: it takes no padding,
+whitespace or other character, no non-zero trailing bits, no other length, a `v` of 27 or
+28 only and a low `s` only, and it trims nothing.
+`encode_capability` is lenient: it accepts `v` as 0, 1, 27 or 28 and either `s`, and writes
 the one token the parser accepts.
 """
 
@@ -42,7 +44,7 @@ class Capability:
     signer: str
     """The delegate voucher-signing address, `0x` + 40 hex."""
     spending_cap: int
-    """Cumulative spend ceiling in USDC base units."""
+    """Cumulative spend ceiling in micro-USDC."""
     expiry: int
     """Unix-seconds expiry."""
     owner_signature: str
@@ -60,14 +62,14 @@ def _from_base64url(body: str) -> bytes:
     for c in body:
         v = _B64URL.find(c)
         if v < 0:
-            raise _bad("capability token body is not valid base64url")
+            raise _bad("capability token body has a character outside base64url")
         buffer = ((buffer << 6) | v) & 0xFFFF
         bits += 6
         if bits >= 8:
             bits -= 8
             out.append((buffer >> bits) & 0xFF)
     if len(body) % 4 == 1 or (buffer & ((1 << bits) - 1)) != 0:
-        raise _bad("capability token body is not valid base64url")
+        raise _bad("capability token body has a non-canonical base64url ending")
     return bytes(out)
 
 
@@ -86,6 +88,8 @@ def parse_capability(token: str) -> Capability:
     Raises `BAD_CAPABILITY` for a wrong prefix, a body that is not canonical base64url, a body
     that is not 133 bytes, a `v` other than 27 or 28, or a high `s`.
     """
+    if not isinstance(token, str):
+        raise _bad("capability token is not a str")
     if not token.startswith(_PREFIX):
         raise _bad("not a dcap1 capability token (missing the `dcap1:` prefix)")
     data = _from_base64url(token[len(_PREFIX) :])
@@ -105,10 +109,12 @@ def parse_capability(token: str) -> Capability:
     )
 
 
-def _fixed(text: str, length: int, what: str) -> bytes:
+def _fixed(text: object, length: int, what: str) -> bytes:
+    if not isinstance(text, str):
+        raise _bad(f"{what} is not a hex string")
     data = from_hex(text.removeprefix("0x"))
     if data is None or len(data) != length:
-        raise _bad(f"{what} is not {length} bytes of hex: {text!r}")
+        raise _bad(f"{what} is not {length} bytes of hex ({len(text)} characters)")
     return data
 
 
@@ -118,8 +124,16 @@ def _u64(value: int, what: str) -> bytes:
     return value.to_bytes(8, "big")
 
 
-def _canonical(signature: bytes | str) -> bytes:
-    raw = signature if isinstance(signature, bytes) else _fixed(signature, 65, "owner_signature")
+_Signature = bytes | bytearray | memoryview | str
+
+
+def _canonical(signature: _Signature) -> bytes:
+    if isinstance(signature, (bytes, bytearray, memoryview)):
+        raw = bytes(signature)
+    elif isinstance(signature, str):
+        raw = _fixed(signature, 65, "owner_signature")
+    else:
+        raise _bad("owner_signature is not bytes or hex")
     if len(raw) != 65:
         raise _bad(f"owner_signature is {len(raw)} bytes, not 65")
     v = raw[64]
@@ -136,15 +150,16 @@ def _canonical(signature: bytes | str) -> bytes:
 
 
 def encode_capability(
-    pool_id: str, signer: str, spending_cap: int, expiry: int, owner_signature: bytes | str
+    pool_id: str, signer: str, spending_cap: int, expiry: int, owner_signature: _Signature
 ) -> str:
     """Return the `dcap1:` token of a grant.
 
     `pool_id` (32 bytes) and `signer` (20 bytes) are hex, with or without `0x`.
     `owner_signature` is the owner's 65-byte `r‖s‖v` EIP-712 signature over the grant, as
-    bytes or hex. `v` may be 0, 1, 27 or 28; the token carries 27 or 28. A high `s` is
-    written as `n − s` with `v` flipped. The signature is not checked against the terms.
-    Raises `BAD_CAPABILITY` for a value that does not fit the layout.
+    bytes (`bytes`, `bytearray` or `memoryview`) or hex. `v` may be 0, 1, 27 or 28; the token
+    carries 27 or 28. A high `s` is written as `n − s` with `v` flipped. The signature is not
+    checked against the terms. Raises `BAD_CAPABILITY` for a value of the wrong type or one that
+    does not fit the layout.
     """
     data = (
         _fixed(pool_id, 32, "pool_id")

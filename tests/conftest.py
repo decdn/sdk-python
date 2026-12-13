@@ -9,10 +9,12 @@ import pytest
 from tests.support.flavour import FLAVOURS, Driver
 
 _FIXTURES = Path(__file__).parent / "fixtures"
-# eth-account imports py_ecc, which raises the interpreter's recursion limit to 100000 for the
-# whole process. At that limit a deeply nested JSON body overflows the C stack instead of
-# raising `RecursionError`, so the run restores the limit once every test module is imported.
-_RECURSION_LIMIT = sys.getrecursionlimit()
+# eth-account imports py_ecc, which raises the interpreter's recursion limit to at least 100000
+# for the whole process. At that limit a deeply nested JSON body overflows the C stack instead of
+# raising `RecursionError`, so the run puts the limit back to at most the default once every test
+# module is imported. Test modules import eth-account at module level only, so nothing raises the
+# limit again after this hook.
+_RECURSION_LIMIT = min(sys.getrecursionlimit(), 1000)
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:

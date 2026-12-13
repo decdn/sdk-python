@@ -215,7 +215,15 @@ pool owner's key as EIP-712 typed data
 `Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)`
 under the domain `PaymentPool`, version `1`, the chain id, and the PaymentPool
 as the verifying contract, then packs the terms and the signature with
-`encode_capability`:
+`encode_capability`. The example signs with eth-account (`pip install eth-account`;
+the SDK does not depend on it). Its inputs:
+
+- `owner_key`: the pool owner's private key
+- `chain_id`, `payment_pool`: the chain id and the PaymentPool contract address
+- `pool_id`: the pool, `0x` + 64 hex
+- `delegate`: the address the capability lets sign vouchers, `0x` + 40 hex
+- `cap`: the cumulative spend ceiling in micro-USDC, at most 2^64 − 1
+- `expiry`: the Unix-seconds expiry, at most 2^64 − 1
 
 ```python
 from eth_account import Account
@@ -249,7 +257,7 @@ message = encode_typed_data(
         "message": {
             "signer": delegate,
             "spendingCap": cap,
-            "poolId": bytes.fromhex(pool_id[2:]),
+            "poolId": bytes.fromhex(pool_id.removeprefix("0x")),
             "expiry": expiry,
         },
     }
@@ -258,11 +266,12 @@ signature = Account.sign_message(message, owner_key).signature
 token = encode_capability(pool_id, delegate, cap, expiry, bytes(signature))
 ```
 
-The token is `dcap1:` and 178 base64url characters: the 133 bytes poolId (32),
-signer (20), spendingCap and expiry (each a big-endian u64) and the signature
-`r‖s‖v` (65), as [ADR 003](https://github.com/decdn/decdn/blob/main/adr/003-payments.md)
-specifies. `encode_capability` takes `v` as 0, 1, 27 or 28 and a high `s`, and
-writes the one canonical form: `v` 27 or 28 and a low `s`. `parse_capability`
+The token is `dcap1:` and 178 base64url characters that decode to 133 bytes:
+poolId (32), signer (20), spendingCap (8) and expiry (8), each integer big-endian,
+then the signature `r‖s‖v` (65), as
+[ADR 003](https://github.com/decdn/decdn/blob/main/adr/003-payments.md) specifies.
+`encode_capability` accepts `v` as 0, 1, 27 or 28 and either `s`, and writes the
+one canonical form: `v` 27 or 28 and a low `s`. `parse_capability`
 accepts that form only, and trims nothing.
 
 ## Verification
@@ -307,7 +316,7 @@ Every failure is a `DecdnError` with a stable `code`:
 | `HASH_MISMATCH`         | The bytes do not hash to the hash that names them                                                   |
 | `TRUNCATED`             | The body is shorter or longer than declared, or the stream failed                                   |
 | `MALFORMED_MANIFEST`    | A bundle manifest that does not parse                                                               |
-| `BAD_CAPABILITY`        | A `dcap1:` token that does not decode, or grant terms `encode_capability` cannot pack               |
+| `BAD_CAPABILITY`        | A `dcap1:` token that does not decode, or grant terms or a signature `encode_capability` cannot write |
 | `NETWORK`               | The gateway could not be reached                                                                    |
 | `CONFIG`                | The client is not set up for the call, or the call cannot be honoured as asked                      |
 | `HTTP`                  | A status the gateway contract does not name                                                         |

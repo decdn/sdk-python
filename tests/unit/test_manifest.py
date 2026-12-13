@@ -2,6 +2,7 @@
 `BundleManifest::parse` accepts and refuses the rest."""
 
 import json
+import sys
 from typing import Any
 
 import pytest
@@ -147,4 +148,6 @@ def test_refuses_bytes_that_do_not_hash_to_the_expected_manifest_hash() -> None:
 
 
 def test_rejects_hostile_nesting_as_malformed() -> None:
+    # A higher limit overflows the C stack before `RecursionError` (tests/conftest.py).
+    assert sys.getrecursionlimit() <= 1000
     malformed(b"[" * 100_000)

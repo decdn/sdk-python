@@ -100,6 +100,12 @@ def _insert(text: str) -> str:
     return PREFIX + BODY[:89] + text + BODY[89:]
 
 
+def _released() -> memoryview:
+    view = memoryview(_signature(V1))
+    view.release()
+    return view
+
+
 def _rejected(token: Any) -> DecdnError:
     with pytest.raises(DecdnError) as info:
         parse_capability(token)
@@ -251,6 +257,16 @@ def test_rejects(token: str, reason: str) -> None:
     assert reason in str(_rejected(token))
 
 
+def test_rejects_a_trailing_newline() -> None:
+    assert "outside base64url" in str(_rejected(TOKEN + "\n"))
+
+
+def test_u64_max_round_trips() -> None:
+    top = (1 << 64) - 1
+    cap = parse_capability(encode_capability(V1["poolId"], V1["signer"], top, top, _signature(V1)))
+    assert (cap.spending_cap, cap.expiry) == (top, top)
+
+
 @pytest.mark.parametrize("token", [TOKEN.encode("ascii"), None, 5], ids=["bytes", "none", "int"])
 def test_rejects_a_token_that_is_not_a_str(token: Any) -> None:
     assert "not a str" in str(_rejected(token))
@@ -265,9 +281,11 @@ def test_rejects_a_token_that_is_not_a_str(token: Any) -> None:
         ({"pool_id": b"\x11" * 32}, "pool_id is not a hex string"),
         ({"signer": "0x" + "a1" * 21}, "signer is not 20 bytes"),
         ({"signer": 123}, "signer is not a hex string"),
-        ({"spending_cap": -1}, "spending_cap is not a u64"),
-        ({"expiry": 1 << 64}, "expiry is not a u64"),
-        ({"expiry": True}, "expiry is not a u64"),
+        ({"spending_cap": -1}, "spending_cap is outside the u64 range"),
+        ({"spending_cap": 10**5000}, "spending_cap is outside the u64 range"),
+        ({"expiry": 1 << 64}, "expiry is outside the u64 range"),
+        ({"expiry": True}, "expiry is not a u64 (bool)"),
+        ({"expiry": 1.0}, "expiry is not a u64 (float)"),
         ({"owner_signature": None}, "owner_signature is not bytes or hex"),
         ({"owner_signature": b"\x00" * 64}, "64 bytes, not 65"),
         ({"owner_signature": "0x1b"}, "owner_signature is not 65 bytes"),
@@ -275,6 +293,8 @@ def test_rejects_a_token_that_is_not_a_str(token: Any) -> None:
         ({"owner_signature": _with_v(V1, 37)}, "v = 37"),
         ({"owner_signature": bytes(64) + b"\x1b"}, "an s outside"),
         ({"owner_signature": bytes(32) + b"\xff" * 32 + b"\x1b"}, "an s outside"),
+        ({"owner_signature": bytes(32) + N.to_bytes(32, "big") + b"\x1b"}, "an s outside"),
+        ({"owner_signature": _released()}, "not readable bytes"),
     ],
 )
 def test_the_encoder_rejects_terms_outside_the_layout(change: dict[str, Any], reason: str) -> None:

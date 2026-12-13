@@ -85,8 +85,8 @@ def _to_base64url(data: bytes) -> str:
 def parse_capability(token: str) -> Capability:
     """Decode a `dcap1:` token without checking its signature.
 
-    Raises `BAD_CAPABILITY` for a wrong prefix, a body that is not canonical base64url, a body
-    that is not 133 bytes, a `v` other than 27 or 28, or a high `s`.
+    Raises `BAD_CAPABILITY` for a token that is not a `str`, a wrong prefix, a body that is not
+    canonical base64url, a body that is not 133 bytes, a `v` other than 27 or 28, or a high `s`.
     """
     if not isinstance(token, str):
         raise _bad("capability token is not a str")
@@ -119,8 +119,10 @@ def _fixed(text: object, length: int, what: str) -> bytes:
 
 
 def _u64(value: int, what: str) -> bytes:
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _U64_MAX:
-        raise _bad(f"{what} is not a u64: {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _bad(f"{what} is not a u64 ({type(value).__name__})")
+    if not 0 <= value <= _U64_MAX:
+        raise _bad(f"{what} is outside the u64 range")
     return value.to_bytes(8, "big")
 
 
@@ -129,7 +131,10 @@ _Signature = bytes | bytearray | memoryview | str
 
 def _canonical(signature: _Signature) -> bytes:
     if isinstance(signature, (bytes, bytearray, memoryview)):
-        raw = bytes(signature)
+        try:
+            raw = bytes(signature)
+        except ValueError as e:
+            raise _bad("owner_signature is not readable bytes") from e
     elif isinstance(signature, str):
         raw = _fixed(signature, 65, "owner_signature")
     else:
@@ -158,8 +163,8 @@ def encode_capability(
     `owner_signature` is the owner's 65-byte `r‖s‖v` EIP-712 signature over the grant, as
     bytes (`bytes`, `bytearray` or `memoryview`) or hex. `v` may be 0, 1, 27 or 28; the token
     carries 27 or 28. A high `s` is written as `n − s` with `v` flipped. The signature is not
-    checked against the terms. Raises `BAD_CAPABILITY` for a value of the wrong type or one that
-    does not fit the layout.
+    checked against the terms. Raises `BAD_CAPABILITY` for a value of the wrong type, a value that
+    does not fit the layout, a `v` other than 0, 1, 27 or 28, or an `s` outside 1..n−1.
     """
     data = (
         _fixed(pool_id, 32, "pool_id")

@@ -41,7 +41,6 @@ dev = [
     "twine>=6",
     "git-cliff>=2.14",
     "pre-commit>=4",
-    "eth-account>=0.13",
 ]
 
 [tool.decdn]

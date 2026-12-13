@@ -1,10 +1,9 @@
 import base64
 from typing import Any
 
+import coincurve
 import pytest
 from Crypto.Hash import keccak
-from eth_account import Account
-from eth_account.messages import SignableMessage, encode_typed_data
 
 from decdn.capability import Capability, encode_capability, parse_capability
 from decdn.errors import DecdnError
@@ -20,40 +19,53 @@ V2: dict[str, Any] = {**fixture, **fixture["v28"]}
 VECTORS = [V1, V2]
 # The order of secp256k1.
 N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+CAPABILITY_TYPE = b"Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)"
 
 
 def _keccak(data: bytes) -> bytes:
     return keccak.new(digest_bits=256, data=data).digest()
 
 
-def _typed_data(vector: dict[str, Any]) -> SignableMessage:
+def _word(n: int) -> bytes:
+    return n.to_bytes(32, "big")
+
+
+def _address(text: str) -> bytes:
+    return bytes(12) + bytes.fromhex(text[2:])
+
+
+def _domain_separator() -> bytes:
     domain = fixture["domain"]
-    return encode_typed_data(
-        full_message={
-            "types": {
-                "EIP712Domain": [
-                    {"name": "name", "type": "string"},
-                    {"name": "version", "type": "string"},
-                    {"name": "chainId", "type": "uint256"},
-                    {"name": "verifyingContract", "type": "address"},
-                ],
-                "Capability": [
-                    {"name": "signer", "type": "address"},
-                    {"name": "spendingCap", "type": "uint256"},
-                    {"name": "poolId", "type": "bytes32"},
-                    {"name": "expiry", "type": "uint64"},
-                ],
-            },
-            "primaryType": "Capability",
-            "domain": {**domain, "chainId": int(domain["chainId"])},
-            "message": {
-                "signer": vector["signer"],
-                "spendingCap": int(vector["spendingCap"]),
-                "poolId": bytes.fromhex(vector["poolId"][2:]),
-                "expiry": int(vector["expiry"]),
-            },
-        }
+    return _keccak(
+        _keccak(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
+        + _keccak(domain["name"].encode())
+        + _keccak(domain["version"].encode())
+        + _word(int(domain["chainId"]))
+        + _address(domain["verifyingContract"])
     )
+
+
+def _struct_hash(vector: dict[str, Any]) -> bytes:
+    return _keccak(
+        _keccak(CAPABILITY_TYPE)
+        + _address(vector["signer"])
+        + _word(int(vector["spendingCap"]))
+        + bytes.fromhex(vector["poolId"][2:])
+        + _word(int(vector["expiry"]))
+    )
+
+
+def _digest(vector: dict[str, Any]) -> bytes:
+    return _keccak(b"\x19\x01" + _domain_separator() + _struct_hash(vector))
+
+
+def _owner_of(vector: dict[str, Any], signature: str) -> str:
+    """The address `signature` recovers to over the vector's digest, `0x` + lowercase hex."""
+    raw = bytes.fromhex(signature[2:])
+    public = coincurve.PublicKey.from_signature_and_message(
+        raw[:64] + bytes([raw[64] - 27]), _digest(vector), hasher=None
+    )
+    return f"0x{_keccak(public.format(compressed=False)[1:])[12:].hex()}"
 
 
 def _encoded(vector: dict[str, Any], signature: Any) -> str:
@@ -114,18 +126,18 @@ def _rejected(token: Any) -> DecdnError:
 
 
 def test_the_typehash_and_domain_separator_match_the_vectors() -> None:
-    capability_type = b"Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)"
-    assert f"0x{_keccak(capability_type).hex()}" == fixture["typehash"]
-    assert f"0x{_typed_data(V1).header.hex()}" == fixture["domainSeparator"]
+    assert f"0x{_keccak(CAPABILITY_TYPE).hex()}" == fixture["typehash"]
+    assert f"0x{_domain_separator().hex()}" == fixture["domainSeparator"]
 
 
 @pytest.mark.parametrize("vector", VECTORS, ids=["v27", "v28"])
-def test_eth_account_signs_each_vector_byte_for_byte(vector: dict[str, Any]) -> None:
-    message = _typed_data(vector)
-    assert f"0x{message.body.hex()}" == vector["structHash"]
-    signed = Account.sign_message(message, fixture["privateKey"])
-    assert f"0x{bytes(signed.message_hash).hex()}" == vector["digest"]
-    assert f"0x{bytes(signed.signature).hex()}" == vector["ownerSignature"]
+def test_each_vector_signs_byte_for_byte(vector: dict[str, Any]) -> None:
+    assert f"0x{_struct_hash(vector).hex()}" == vector["structHash"]
+    assert f"0x{_digest(vector).hex()}" == vector["digest"]
+    # libsecp256k1 signs with an RFC 6979 nonce, as cast and alloy do, so the signature is pinned.
+    key = coincurve.PrivateKey(bytes.fromhex(fixture["privateKey"][2:]))
+    raw = key.sign_recoverable(_digest(vector), hasher=None)
+    assert f"0x{(raw[:64] + bytes([raw[64] + 27])).hex()}" == vector["ownerSignature"]
 
 
 @pytest.mark.parametrize("vector", VECTORS, ids=["v27", "v28"])
@@ -140,8 +152,7 @@ def test_each_vector_encodes_to_its_token_and_decodes_back(vector: dict[str, Any
         expiry=int(vector["expiry"]),
         owner_signature=vector["ownerSignature"],
     )
-    owner = Account.recover_message(_typed_data(vector), signature=bytes.fromhex(cap.owner_signature[2:]))
-    assert owner == fixture["owner"]
+    assert _owner_of(vector, cap.owner_signature) == fixture["owner"].lower()
 
 
 def test_the_tokens_end_in_the_pinned_characters() -> None:

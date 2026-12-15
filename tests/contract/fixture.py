@@ -15,12 +15,12 @@ from typing import Any, Literal, TypedDict
 
 import httpx
 
+from decdn.capability import encode_capability
 from decdn.pointer import PointerDomain
 from tests.conftest import fixture_json
 from tests.fake_gateway import FakeGateway
 from tests.support.flavour import FLAVOURS, Driver
 from tests.support.host_transport import AsyncHostTransport, HostTransport
-from tests.support.postcard import encode_capability
 
 Mode = Literal["public", "loopback"]
 

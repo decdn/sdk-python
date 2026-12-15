@@ -7,6 +7,7 @@ from decdn.base32 import (
 )
 from decdn.capability import (
     Capability,
+    encode_capability,
     parse_capability,
 )
 from decdn.client import (
@@ -77,6 +78,7 @@ __all__ = [
     "hash_to_base32",
     # capability
     "Capability",
+    "encode_capability",
     "parse_capability",
     # client
     "AsyncClient",

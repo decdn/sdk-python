@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from decdn.base32 import hash_to_base32
+from decdn.capability import encode_capability
 from decdn.client import Client
 from decdn.errors import DecdnError
 from decdn.pointer import PointerDomain
@@ -21,7 +22,6 @@ from tests.fake_gateway import (
     checksum,
 )
 from tests.support.host_transport import AsyncHostTransport, HostTransport
-from tests.support.postcard import encode_capability
 
 
 def client(fake: FakeGateway, *, follow: bool = False) -> httpx.Client:

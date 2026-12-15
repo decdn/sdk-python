@@ -91,7 +91,6 @@ _DECDN_REF = re.compile(r"decdn:([0-9a-fA-F]{64})")
 _SCOPE_SIGNATURE = re.compile(r"(?:0x)?(?:[0-9a-fA-F]{2})*")
 _SIGNATURE_BYTES = 65
 _U64_MAX = 2**64 - 1
-_CSP = "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self'"
 
 
 def _ext_type(name: str) -> str:
@@ -776,7 +775,6 @@ class FakeGateway:
                 if req.method == "HEAD"
                 else self._serve(uri, "site", req.headers.get("range"), search, site.pointer)
             )
-        response.headers["content-security-policy"] = _CSP
         return response
 
     def _manifest_of(self, hash_: str) -> BundleManifest | httpx.Response:

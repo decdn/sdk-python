@@ -76,7 +76,8 @@ async def test_verifies_a_page_by_its_entry_hash_unrewritten(contract: Contract,
 async def test_rewrites_the_page_on_its_site(contract: Contract, client: Driver) -> None:
     c = contract
     r = await client.get(f"decdn:{c.bundle}/index.html", verify=False)
-    assert "connect-src 'self'" in (r.headers.get("content-security-policy") or "")
+    # A site is served as a web host serves one: no gateway policy.
+    assert r.headers.get("content-security-policy") is None
     assert f"/_decdn/{c.blob}" in await client.text(r)
 
 

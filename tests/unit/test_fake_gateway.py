@@ -23,8 +23,6 @@ from tests.fake_gateway import (
 from tests.support.host_transport import AsyncHostTransport, HostTransport
 from tests.support.postcard import encode_capability
 
-CSP = "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self'"
-
 
 def client(fake: FakeGateway, *, follow: bool = False) -> httpx.Client:
     return httpx.Client(transport=fake.transport(), follow_redirects=follow)
@@ -95,7 +93,7 @@ def test_site_serves_entry_with_type() -> None:
         assert r.headers["content-type"] == "text/plain; charset=utf-8"
         assert r.headers["content-disposition"] == 'inline; filename="a.txt"'
         assert r.headers["content-length"] == "1"
-        assert r.headers["content-security-policy"] == CSP
+        assert "content-security-policy" not in r.headers
         assert c.get(f"{site}/d/data.json").headers["content-type"] == "application/json"
         assert c.get(f"{site}/blob.bin").content == b"\x00\x01"
         listing = c.get(f"{site}/")
@@ -115,7 +113,7 @@ def test_site_serves_entry_with_type() -> None:
         assert "content-security-policy" not in bare.headers
 
 
-def test_site_rewrites_html_and_sets_csp() -> None:
+def test_site_rewrites_html_and_sets_no_csp() -> None:
     fake = funded_public()
     img = fake.add_blob(b"\x89PNG")
     m = fake.add_bundle({"index.html": f'<img src="decdn:{img}">', "s/style.css": f"a{{b:url(decdn:{img})}}"})
@@ -125,14 +123,14 @@ def test_site_rewrites_html_and_sets_csp() -> None:
         assert r.status_code == 200
         assert r.text == f'<img src="/_decdn/{img}">'
         assert r.headers["content-type"] == "text/html; charset=utf-8"
-        assert r.headers["content-security-policy"] == CSP
+        assert "content-security-policy" not in r.headers
         assert "content-length" not in r.headers
         css = c.get(f"{site}/s/style.css")
         assert css.text == f"a{{b:url(/_decdn/{img})}}"
         assert css.headers["content-type"] == "text/css; charset=utf-8"
         blob = c.get(f"{site}/_decdn/{img}")
         assert blob.content == b"\x89PNG"
-        assert blob.headers["content-security-policy"] == CSP
+        assert "content-security-policy" not in blob.headers
         head = c.head(f"{site}/")
         assert head.headers["etag"] == f'"{m.entry("index.html").hash}"'  # type: ignore[union-attr]
         assert "content-length" not in head.headers

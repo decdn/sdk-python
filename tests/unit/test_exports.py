@@ -70,7 +70,6 @@ EXPECTED = [
 
 
 def test_version_is_pyprojects() -> None:
-    # scripts/release.sh bumps both together.
     pyproject = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text())
     assert decdn.__version__ == pyproject["project"]["version"]
 

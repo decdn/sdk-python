@@ -8,6 +8,8 @@ license-files = ["LICENSE-*"]
 requires-python = ">=3.11"
 keywords = ["decdn", "cdn", "blake3", "content-addressed", "gateway"]
 classifiers = [
+    # PyPI refuses an upload with this classifier: 0.1.0 is the last version.
+    "Private :: Do Not Upload",
     "Typing :: Typed",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
@@ -39,7 +41,6 @@ dev = [
     "ruff>=0.17",
     "mypy>=1.19",
     "twine>=6",
-    "git-cliff>=2.14",
     "pre-commit>=4",
 ]
 

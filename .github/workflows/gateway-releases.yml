@@ -57,7 +57,7 @@ jobs:
             {
               echo "### Released decdn gateways skipped"
               echo
-              echo "\`[tool.decdn] harness-floor\` in \`pyproject.toml\` is empty: no decdn release ships the e2e harness that runs this SDK's contract suite yet. Set it to the first one that does (RELEASING.md)."
+              echo "\`[tool.decdn] harness-floor\` in \`pyproject.toml\` is empty: no decdn release ships the e2e harness that runs this SDK's contract suite yet. Set it to the first one that does."
             } >> "$GITHUB_STEP_SUMMARY"
           else
             latest=$(gh api repos/decdn/decdn/releases/latest --jq .tag_name)

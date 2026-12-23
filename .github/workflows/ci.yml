@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Lint, types, the changelog config, unit, script and contract tests (against
+  # Lint, types, unit, script and contract tests (against
   # the fake gateway) and the build. The real-gateway contract runs are decdn's
   # e2e harness.
   test:
@@ -39,8 +39,6 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy
-      # Parses cliff.toml and renders the unreleased section.
-      - run: uv run git-cliff --unreleased --strip all
       - run: uv run pytest
       - run: uv build
 
@@ -99,7 +97,7 @@ jobs:
       - run: uv sync
       - run: uv run pytest
 
-  # The package as PyPI would ship it: twine check and the wheel's contents.
+  # The built package: twine check and the wheel's contents.
   package:
     name: package
     runs-on: ubuntu-latest

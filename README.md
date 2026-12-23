@@ -31,6 +31,15 @@
   <a href="https://discord.gg/vVbNswKVGX">Discord</a>
 </h3>
 
+> [!IMPORTANT]
+> **This client gets no more releases.** Its only version is 0.1.0, for
+> `decdn gateway` v0.3.0 and v0.3.1. Later gateways have another capability API
+> and token format, and this branch follows them, unpublished.
+>
+> Use the native client. It needs no gateway, and has the name `decdn` from 0.4
+> on ([decdn/decdn](https://github.com/decdn/decdn/blob/main/crates/ffi/python/README.md)).
+> To read from a public gateway, any HTTP client will do.
+
 Python client for [deCDN](https://github.com/decdn/decdn), for Python 3.11+.
 It speaks HTTP to a `decdn gateway`, which pays for every pull and verifies
 it, and it hashes the bytes again with BLAKE3 wherever it holds a whole blob
@@ -71,10 +80,15 @@ the same shapes.
 ## Install
 
 ```sh
-pip install decdn
+pip install decdn==0.1.0
 # or
-uv add decdn
+uv add decdn==0.1.0
 ```
+
+Name the version: from 0.4 on, a plain `decdn` is the native client. Its API is
+different. The
+[README of 0.1.0](https://github.com/decdn/sdk-python/blob/v0.1.0/README.md)
+describes that version. This one describes the branch.
 
 ## Gateways
 
@@ -98,7 +112,7 @@ Two floors in `pyproject.toml` (`[tool.decdn]`) say which `decdn gateway`
 releases the SDK works against:
 
 - `gateway-floor` (`0.3.0`) is the oldest gateway whose HTTP contract the SDK
-  supports, checked at release. It is the release that carries
+  supports. It is the release that carries
   [cross-origin reads](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#cross-origin-reads),
   which a public gateway needs. That floor covers a public client alone: a
   loopback client speaks the pending-key capability API and takes no token,
@@ -106,8 +120,7 @@ releases the SDK works against:
   loopback request fails with `HTTP` (the gateway's 401). A public client's
   bundle or entry request with a namespace hint also needs a release after
   0.3.1: the SDK asks for the one-label site host `<ns>-<hash32>.<host>`, which
-  0.3.0 and 0.3.1 answer with 403. The floor rises to the first release that
-  carries both before the SDK's next release.
+  0.3.0 and 0.3.1 answer with 403. 0.1.0 itself speaks the earlier API.
 - `harness-floor` is the first decdn release whose e2e harness runs this SDK's
   contract suite ([CONTRIBUTING.md](CONTRIBUTING.md#the-contract-suite-fake-and-real-gateway)).
   It is empty until that release exists: the released-gateway run starts with
@@ -413,9 +426,8 @@ gateway in decdn's CI
 ([`sdk_contract.rs`](https://github.com/decdn/decdn/blob/main/crates/e2e/src/sdk_contract.rs)),
 so the two cannot drift apart. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Releases are cut from signed `v*` tags ([RELEASING.md](RELEASING.md)); the
-keys that sign them are in [`KEYS`](KEYS) (`gpg --import KEYS`, then
-`git verify-tag vX.Y.Z`).
+The `v*` tags are signed; the keys that sign them are in [`KEYS`](KEYS)
+(`gpg --import KEYS`, then `git verify-tag vX.Y.Z`).
 
 ## License
 

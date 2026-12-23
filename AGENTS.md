@@ -38,7 +38,7 @@ scripts/check-package.sh  # after `uv build`: twine check + wheel contents
   exceed 2^53, and Python ints carry them; never go through `float`.
 - **Released gateways and two floors.** `[tool.decdn]` in `pyproject.toml`
   holds two floors. `gateway-floor` (0.3.0) is the oldest gateway whose HTTP
-  contract the SDK supports, checked at release. `harness-floor` is the
+  contract the SDK supports. `harness-floor` is the
   first decdn release whose e2e harness runs this SDK's contract suite; it
   is empty until that release exists. The fixture file decdn's harness
   writes is a contract: a suite change must still read what the floor's
@@ -48,9 +48,9 @@ scripts/check-package.sh  # after `uv build`: twine check + wheel contents
 - **Present tense.** Comments, docstrings and docs describe what the code
   does, not its history.
 - **Conventional commits** (the `commit-msg` pre-commit hook checks commit
-  messages; PR titles follow the same format). PRs are squash-merged, so the
-  PR title is the changelog entry: the release script renders `CHANGELOG.md`
-  sections with git-cliff. Until the first release, user-visible changes go
-  in the hand-written `[Unreleased]` section; after it, never edit
-  `CHANGELOG.md` by hand or add an `[Unreleased]` section. Releases follow
-  RELEASING.md.
+  messages; PR titles follow the same format). PRs are squash-merged with the
+  PR title as the commit subject.
+- **No more releases.** 0.1.0 is the only version of this package, and the
+  `Private :: Do Not Upload` classifier has PyPI refuse another. The native
+  client in [decdn/decdn](https://github.com/decdn/decdn) has the name from
+  0.4 on. This repo is kept for decdn's `SDK contract` workflow.

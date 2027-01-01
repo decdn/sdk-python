@@ -20,6 +20,7 @@ from tests.fake_gateway import (
     NO_CAPABILITY,
     NO_FETCH_SITE,
     FakeGateway,
+    Registered,
     checksum,
 )
 from tests.support.host_transport import AsyncHostTransport, HostTransport
@@ -324,22 +325,77 @@ def test_loopback_pays_with_the_first_usable_capability_in_registration_order() 
         r = c.get(f"{fake.url}/{h}")
         assert (r.status_code, r.text) == (402, f"{NO_CAPABILITY}\n")
         assert r.headers["content-type"] == "text/plain; charset=utf-8"
-        # Inside the expiry margin, spent, then one whose pool stops for funding: the fourth pays.
-        near = fake.grant("0x" + "01" * 32, expiry=int(time.time()) + EXPIRY_MARGIN_SECS)
-        spent = fake.grant("0x" + "02" * 32)
-        spent.spent = True
-        drained = fake.grant("0x" + "03" * 32)
+        # Inside the expiry margin, then one whose pool stops for funding: the third pays.
+        fake.grant("0x" + "01" * 32, expiry=int(time.time()) + EXPIRY_MARGIN_SECS)
+        drained = fake.grant("0x" + "02" * 32)
         fake.unfunded_pools.add(drained.pool)
-        paying = fake.grant("0x" + "04" * 32)
+        paying = fake.grant("0x" + "03" * 32)
         r = c.get(f"{fake.url}/{h}")
         assert (r.status_code, r.content) == (200, b"hello")
-        assert [g.spent for g in (near, spent, drained, paying)] == [False, True, True, False]
-        paying.spent = True
+        assert fake.paid == [paying]
+        # The gateway keeps the one that stopped, and lists none as spent.
+        assert [e["spent"] for e in c.get(f"{fake.url}/_capability").json()] == [False] * 3
+        fake.unfunded_pools.add(paying.pool)
         assert c.get(f"{fake.url}/{h}").status_code == 402
         # A blob the cache holds whole costs no pull, so it needs no capability.
         fake.cached.add(h)
         r = c.get(f"{fake.url}/{h}")
         assert (r.status_code, r.content) == (200, b"hello")
+
+
+def test_loopback_pays_last_with_a_capability_whose_pull_stopped_for_funding() -> None:
+    fake = FakeGateway("loopback")
+    h = fake.add_blob("hello")
+    cut = fake.add_blob("cut short")
+    fake.truncated.add(cut)
+    a, b = fake.grant("0x" + "0a" * 32), fake.grant("0x" + "0b" * 32)
+    with client(fake) as c:
+
+        def payer(hash_: str = h) -> Registered:
+            c.get(f"{fake.url}/{hash_}")
+            return fake.paid[-1]
+
+        fake.unfunded_pools.add(a.pool)
+        assert payer() is b
+        # With USDC in its pool again, it still pays after the other.
+        fake.unfunded_pools.clear()
+        assert payer() is b
+        # Both stop: the one that stopped first takes the next pull.
+        fake.unfunded_pools.update((a.pool, b.pool))
+        assert c.get(f"{fake.url}/{h}").status_code == 402
+        fake.unfunded_pools.clear()
+        with pytest.raises(httpx.TransportError):
+            c.get(f"{fake.url}/{cut}")
+        assert fake.paid[-1] is b
+        # The cut pull gave it no place back, so a new capability pays before it.
+        d = fake.grant("0x" + "0d" * 32)
+        assert payer() is d
+        # A whole one does.
+        fake.unfunded_pools.add(d.pool)
+        assert payer() is b
+        fake.grant("0x" + "0e" * 32)
+        assert payer() is b
+
+
+def test_public_keeps_an_order_of_payment_for_each_host() -> None:
+    fake = FakeGateway("public", host="decdn.test:8484")
+    m = fake.add_bundle({"a.txt": "x"})
+    fake.pointers[7] = m.hash
+    fake.pointers[8] = m.hash
+    scoped = fake.grant("0x" + "01" * 32, hosts=["7.decdn.test", "8.decdn.test"])
+    anything = fake.grant("0x" + "02" * 32)
+    with client(fake) as c:
+
+        def payer(namespace: int) -> Registered:
+            assert c.get(f"http://{namespace}.decdn.test:8484/a.txt").text == "x"
+            return fake.paid[-1]
+
+        assert payer(7) is scoped
+        fake.unfunded_pools.add(scoped.pool)
+        assert payer(7) is anything
+        fake.unfunded_pools.clear()
+        assert payer(7) is anything
+        assert payer(8) is scoped
 
 
 def test_loopback_ignores_the_hosts_a_capability_names() -> None:
@@ -349,11 +405,11 @@ def test_loopback_ignores_the_hosts_a_capability_names() -> None:
         scoped = fake.grant("0x" + "01" * 32, hosts=["www.example.com"])
         anything = fake.grant("0x" + "02" * 32)
         assert c.get(f"{fake.url}/{h}").content == b"hello"
-        # The first registered pays first: a funding stop on its pool retires it, and the next one
-        # takes the request.
+        # The first registered pays first: when its pull stops for funding, the next one takes the
+        # request.
         fake.unfunded_pools.add(scoped.pool)
         assert c.get(f"{fake.url}/{h}").content == b"hello"
-        assert (scoped.spent, anything.spent) == (True, False)
+        assert fake.paid == [scoped, anything]
 
 
 def test_public_pays_with_a_capability_that_names_hosts_only_on_those_hosts() -> None:
@@ -380,9 +436,11 @@ def test_public_pays_with_a_capability_that_names_hosts_only_on_those_hosts() ->
         # Registered after one for any host, it still pays first on its host.
         anything = fake.grant("0x" + "02" * 32)
         fake.capabilities.reverse()
+        assert c.get("http://7.decdn.test/a.txt").text == "x"
+        assert fake.paid[-1] is scoped
         fake.unfunded_pools.add(scoped.pool)
         assert c.get("http://7.decdn.test/a.txt").text == "x"
-        assert (scoped.spent, anything.spent) == (True, False)
+        assert fake.paid[-1] is anything
 
 
 def test_public_nothing_pays_503_json_and_retry_after() -> None:
@@ -403,11 +461,13 @@ def test_public_nothing_pays_503_json_and_retry_after() -> None:
         assert c.get(f"{fake.url}/{h}").content == b"0123456789"
         held = fake.grant()
         assert c.get(f"{site}/a.txt").text == "x"
-        # A pull no capability can pay leaves the capabilities usable.
+        # A pull no capability can pay leaves the capabilities in their place.
         fake.unfunded.add(h)
         fake.cached.clear()
         assert c.get(f"{fake.url}/{h}").status_code == 503
-        assert held.spent is False
+        fake.grant("0x" + "02" * 32)
+        assert c.get(f"{site}/a.txt").text == "x"
+        assert fake.paid[-1] is held
 
 
 def test_public_capability_api_on_the_bare_host() -> None:

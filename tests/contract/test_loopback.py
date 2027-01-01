@@ -10,6 +10,7 @@ own pool, and each flavour registers its own.
 import json
 import re
 from collections.abc import Iterator
+from typing import Any
 
 import httpx
 import pytest
@@ -17,6 +18,7 @@ import pytest
 from decdn.base32 import hash_to_base32
 from decdn.capability import parse_capability
 from decdn.client import ByteRange
+from decdn.errors import DecdnError
 from decdn.hashing import blake3_hex
 from tests.contract.fixture import Contract, contract, shipped_after
 from tests.fake_gateway import CROSS_ORIGIN, CROSS_SITE, NO_CAPABILITY, NO_FETCH_SITE
@@ -85,6 +87,26 @@ if shipped_after("0.3.1"):
             )
             assert r.status_code == 422, body
             assert r.text.startswith('expected {"capability", "terms"}: '), body
+
+    async def test_refuses_terms_changed_after_they_were_signed(
+        contract: Contract, flavour: Driver, client: Driver
+    ) -> None:
+        if not contract.real:
+            pytest.skip("the fake checks a signature's length alone")
+        registration = contract.registration(flavour)
+        grant = parse_capability(registration["capability"])
+        changes: tuple[dict[str, Any], ...] = (
+            {"hosts": ["www.example.com"]},
+            {"max_blob_mb": 1},
+            {"challenge_above_mb": 0},
+        )
+        for change in changes:
+            terms: Any = {**registration["terms"], **change}
+            with pytest.raises(DecdnError) as e:
+                await client.loopback_register(registration["capability"], terms)
+            assert e.value.code == "UNPROCESSABLE", change
+            assert e.value.body == "the terms are not signed by the key that signed the capability"
+        assert (await client.loopback_delegate()).address.lower() == grant.signer.lower()
 
     async def test_registers_a_capability_from_each_pool_on_the_one_key(
         contract: Contract, flavour: Driver, client: Driver

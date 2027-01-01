@@ -217,8 +217,9 @@ signed, with `UNPROCESSABLE`
 
 A key holds one capability per pool, and capabilities from several pools.
 `client.loopback.capabilities()` lists what the gateway holds in registration
-order. A request goes to the first registered one that is not spent and not near
-its expiry. When none can pay, a request the gateway must pull fails with
+order. A request goes to the first registered one that is not near its expiry.
+One whose pull stopped for funding pays last, until a pull it pays for ends whole.
+When none can pay, a request the gateway must pull fails with
 `PAYMENT_REQUIRED`; a blob its cache holds whole still comes, at no cost. The
 gateway keeps keys and capabilities in memory, so after a restart you register
 again. A `dcap1:` token decodes offline with `parse_capability`.

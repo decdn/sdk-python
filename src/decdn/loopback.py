@@ -69,7 +69,8 @@ class RegisteredCapability:
     cap: int
     # Unix-seconds expiry.
     expiry: int
-    # Whether a pull stopped for funding on it; the gateway pays with it no more.
+    # False in each entry: the gateway drops a capability that the chain shows cannot pay. One
+    # whose pull stopped for funding can stay listed.
     spent: bool
     # The hosts its terms name; `None` when they name `"any"`.
     hosts: tuple[str, ...] | None = None

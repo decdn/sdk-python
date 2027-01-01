@@ -598,7 +598,7 @@ def test_pays_a_raw_blobs_proof_once_under_a_sites_decdn_too() -> None:
             assert r.status_code == 200
             assert r.headers.get("content-length") == "11"
             # A proven size answers with nothing that can pay.
-            fake.capabilities[0].spent = True
+            fake.unfunded_pools.add(fake.capabilities[0].pool)
 
 
 async def test_answers_the_empty_blob_with_no_proof(flavour: Driver) -> None:

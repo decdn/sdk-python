@@ -198,7 +198,7 @@ API = ("/_delegate", "/_capability", "/_status")
 _EXPECTED = 'expected {"capability", "terms"}'
 
 
-@dataclass
+@dataclass(eq=False)
 class Registered:
     """A capability a delegate key holds; `signer` and `pool` lowercase."""
 
@@ -206,8 +206,6 @@ class Registered:
     pool: str
     cap: int
     expiry: int
-    # A pull stopped for funding on it: the gateway pays with it no more.
-    spent: bool = False
     # The terms: the hosts they name (`None` for `"any"`), and the size limits they set.
     hosts: list[str] | None = None
     max_blob_mb: int | None = None
@@ -340,9 +338,15 @@ class FakeGateway:
         self.pending: str | None = None
         # Capabilities in registration order: within a rank, the order the gateway pays with them.
         self.capabilities: list[Registered] = []
-        # Pools, lowercase, whose pulls stop for funding: a capability from one is retired and the
-        # next one pays.
+        # Pools, lowercase, whose pulls stop for funding: the next capability takes the pull, and one
+        # from such a pool pays last from then on.
         self.unfunded_pools: set[str] = set()
+        # The capability that paid each pull, in order.
+        self.paid: list[Registered] = []
+        # The capabilities that pay last after a funding stop, in the order they stopped: by the
+        # pointer's host the request was on, and under `None` for every other request. A gateway
+        # makes one that stopped on more than 16 hosts pay last on all of them; the fake does not.
+        self._stopped: dict[str | None, list[Registered]] = {}
         # The deployment pointers are verified on (public).
         self.pointer_domain: PointerDomain | None = None
         # Namespace owners on that deployment, lowercase.
@@ -529,36 +533,49 @@ class FakeGateway:
             },
         )
 
-    def _pay(self, uri: DecdnUri, pointer: int | None = None) -> httpx.Response | None:
+    def _pay(
+        self, uri: DecdnUri, pointer: int | None = None, *, lookup: bool = False
+    ) -> httpx.Response | None:
         """Pay the pull of `uri`: `None` when the cache holds it or a held capability pays.
 
         `pointer` is the namespace whose pointer serves the request on a public gateway (`None`
-        for any other request). A funding stop on the paying capability's pool retires it, and the
-        next one takes the request. When none can, the refusal.
+        for any other request). When a pull stops for funding on a capability, the next one takes
+        the request, and the stopped one pays last on that host until a pull it pays for there ends
+        whole, which a size `lookup` does not. When none can pay, the refusal.
         """
         if uri.kind == "blob" and uri.hash in self.cached:
             return None
+        if uri.hash in self.unfunded:
+            return self._cannot_pay(uri)
+        whole = not lookup and uri.hash in self.blobs and uri.hash not in self.truncated
+        # Terms name a host with no port.
+        host = None if pointer is None else f"{pointer}.{self.host.split(':')[0]}"
         unfunded = {p.lower() for p in self.unfunded_pools}
-        while (held := self._paying(pointer)) is not None:
-            if held.pool not in unfunded:
-                return None
-            held.spent = True
+        stopped = self._stopped.setdefault(host, [])
+        for held in self._paying(host):
+            stops = held.pool in unfunded
+            if held in stopped and (stops or whole):
+                stopped.remove(held)
+            if stops:
+                stopped.append(held)
+                continue
+            self.paid.append(held)
+            return None
         return self._cannot_pay(uri)
 
-    def _paying(self, pointer: int | None) -> Registered | None:
-        """The capability the next pull pays with, among those not spent and outside the expiry margin.
+    def _paying(self, host: str | None) -> list[Registered]:
+        """The capabilities that may pay for a request, outside the expiry margin, in order of payment.
 
-        On a loopback gateway, the earliest registered. On a public one, the earliest whose terms
-        name the host of the namespace `pointer`, else the earliest for any host.
+        On a loopback gateway, every one as registered. On a public one, those whose terms name
+        `host`, then those for any host. After them, those that stopped for funding on `host`.
         """
         deadline = int(time.time()) + EXPIRY_MARGIN_SECS
-        usable = [r for r in self.capabilities if not r.spent and r.expiry > deadline]
-        if self.mode == "loopback":
-            return next(iter(usable), None)
-        host = None if pointer is None else f"{pointer}.{self.host.split(':')[0]}"
-        named = (r for r in usable if r.hosts is not None and host in r.hosts)
-        unnamed = (r for r in usable if r.hosts is None)
-        return next(named, None) or next(unnamed, None)
+        usable = [r for r in self.capabilities if r.expiry > deadline]
+        if self.mode == "public":
+            named = [r for r in usable if r.hosts is not None and host in r.hosts]
+            usable = named + [r for r in usable if r.hosts is None]
+        stopped = self._stopped.get(host, [])
+        return [r for r in usable if r not in stopped] + [r for r in stopped if r in usable]
 
     def _cannot_pay(self, uri: DecdnUri) -> httpx.Response:
         """The answer when nothing can pay for `uri`: 402 text (loopback) or 503 JSON (public)."""
@@ -625,7 +642,7 @@ class FakeGateway:
         """The capabilities `GET /_capability` lists: unexpired, in registration order."""
         now = int(time.time())
         return [
-            {"cap": r.cap, **r.registration(), "spent": r.spent} for r in self.capabilities if r.expiry > now
+            {"cap": r.cap, **r.registration(), "spent": False} for r in self.capabilities if r.expiry > now
         ]
 
     def _register(self, req: httpx.Request) -> httpx.Response:
@@ -841,11 +858,9 @@ class FakeGateway:
         data = self.blobs.get(uri.hash)
         # The empty root is empty, with no proof.
         if uri.hash not in self._proven and (data is None or len(data) != 0):
-            refused = self._pay(uri, pointer)
+            refused = self._pay(uri, pointer, lookup=True)
             if refused is not None:
                 return refused
-            if uri.hash in self.unfunded:
-                return self._cannot_pay(uri)
             if data is None:
                 return _text(404, "not found\n")
             self._proven.add(uri.hash)
@@ -869,8 +884,6 @@ class FakeGateway:
         refused = self._pay(uri, pointer)
         if refused is not None:
             return refused
-        if uri.hash in self.unfunded:
-            return self._cannot_pay(uri)
         if uri.kind == "blob":
             # The gateway proves a raw blob's size before it answers, so a raw blob answers as a
             # sized entry does.

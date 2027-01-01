@@ -30,10 +30,9 @@ from decdn.hashing import (
 )
 from decdn.loopback import (
     AsyncLoopbackApi,
-    CapabilityScope,
+    CapabilityTerms,
     Delegate,
     LoopbackApi,
-    NamespaceScope,
     RegisteredCapability,
     Registration,
 )
@@ -97,10 +96,9 @@ __all__ = [
     "create_blake3",
     # loopback
     "AsyncLoopbackApi",
-    "CapabilityScope",
+    "CapabilityTerms",
     "Delegate",
     "LoopbackApi",
-    "NamespaceScope",
     "RegisteredCapability",
     "Registration",
     # manifest

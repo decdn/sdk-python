@@ -8,7 +8,7 @@ import pytest
 
 from decdn.client import AsyncClient, ByteRange, Client, Context, HeadInfo, Resolved, VerifyMode
 from decdn.errors import DecdnError, ErrorCode
-from decdn.loopback import CapabilityScope
+from decdn.loopback import CapabilityTerms
 from decdn.manifest import BundleManifest
 from decdn.response import AsyncResponse, Response
 from decdn.uri import DecdnUri
@@ -121,11 +121,11 @@ class Driver:
             return c.loopback.delegate()
         return await c.loopback.delegate()
 
-    async def loopback_register(self, capability: str, scope: CapabilityScope) -> Any:
+    async def loopback_register(self, capability: str, terms: CapabilityTerms) -> Any:
         c = self.client
         if isinstance(c, Client):
-            return c.loopback.register_capability(capability, scope)
-        return await c.loopback.register_capability(capability, scope)
+            return c.loopback.register_capability(capability, terms)
+        return await c.loopback.register_capability(capability, terms)
 
     async def loopback_capabilities(self) -> Any:
         c = self.client

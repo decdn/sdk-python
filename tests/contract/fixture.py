@@ -16,6 +16,7 @@ from typing import Any, Literal, TypedDict
 import httpx
 
 from decdn.capability import encode_capability
+from decdn.loopback import CapabilityTerms
 from decdn.pointer import PointerDomain
 from tests.conftest import fixture_json
 from tests.fake_gateway import FakeGateway
@@ -29,9 +30,11 @@ SECOND_POOL = "0x" + "a2" * 32
 
 
 class CapabilityFile(TypedDict):
-    """A `dcap1:` issued to the gateway's pending key, not yet registered."""
+    """A `dcap1:` issued to the gateway's pending key and its signed terms, not yet registered: the
+    body `PUT /_capability` takes."""
 
     capability: str
+    terms: CapabilityTerms
 
 
 class PointerFile(TypedDict, total=False):
@@ -92,7 +95,7 @@ class Contract:
     mode: Mode
     gateway_url: str
     connect: str
-    capabilities: list[str]
+    capabilities: list[CapabilityFile]
     bundle: str
     files: dict[str, bytes]
     blob: str
@@ -100,9 +103,13 @@ class Contract:
     pointer: PointerFixture | None
     _close: Callable[[], None] | None = field(default=None, repr=False)
 
-    def capability(self, flavour: Driver) -> str:
-        """The capability this flavour registers (loopback)."""
+    def registration(self, flavour: Driver) -> CapabilityFile:
+        """The capability this flavour registers, with its signed terms (loopback)."""
         return self.capabilities[_index(flavour)]
+
+    def capability(self, flavour: Driver) -> str:
+        """The `dcap1:` token this flavour registers (loopback)."""
+        return self.registration(flavour)["capability"]
 
     def namespace(self, flavour: Driver) -> int:
         """The namespace this flavour points (public)."""
@@ -209,7 +216,9 @@ def fake(mode: Mode) -> tuple[FixtureFile, FakeGateway, Callable[[], None]]:
             int(c["expiry"]),
             bytes.fromhex(c["ownerSignature"].removeprefix("0x")),
         )
-        file["capabilities"] = [{"capability": c["token"]}, {"capability": second}]
+        # The fake checks the shape of the terms signature alone.
+        terms: CapabilityTerms = {"hosts": "any", "signature": "0x" + "5c" * 65}
+        file["capabilities"] = [{"capability": token, "terms": terms} for token in (c["token"], second)]
         gw.pend(c["signer"])
     return file, gw, listener.close
 
@@ -270,7 +279,7 @@ def contract(mode: Mode) -> Contract:
         mode=mode,
         gateway_url=file["gatewayUrl"],
         connect=file["connect"],
-        capabilities=[e["capability"] for e in file.get("capabilities", [])],
+        capabilities=file.get("capabilities", []),
         bundle=file["bundle"],
         files={k: bytes.fromhex(v) for k, v in file["files"].items()},
         blob=file["blob"],

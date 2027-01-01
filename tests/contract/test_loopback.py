@@ -20,6 +20,7 @@ from decdn.capability import parse_capability
 from decdn.client import ByteRange
 from decdn.errors import DecdnError
 from decdn.hashing import blake3_hex
+from decdn.loopback import CapabilityTerms, RegisteredCapability, Registration
 from tests.contract.fixture import Contract, contract, shipped_after
 from tests.fake_gateway import CROSS_ORIGIN, CROSS_SITE, NO_CAPABILITY, NO_FETCH_SITE
 from tests.support.flavour import FLAVOURS, Driver, rejects
@@ -37,6 +38,17 @@ def contract_fixture() -> Iterator[Contract]:
 @pytest.fixture
 async def client(contract: Contract, flavour: Driver) -> Driver:
     return await contract.open(flavour)
+
+
+def _terms(answer: Registration | RegisteredCapability) -> tuple[Any, ...]:
+    """The terms an answer of the gateway names."""
+    return (answer.hosts, answer.max_blob_mb, answer.challenge_above_mb)
+
+
+def _signed(terms: CapabilityTerms) -> tuple[Any, ...]:
+    """What the gateway answers for `terms`: `"any"` and an absent limit as `None`."""
+    hosts = None if terms["hosts"] == "any" else tuple(terms["hosts"])
+    return (hosts, terms.get("max_blob_mb"), terms.get("challenge_above_mb"))
 
 
 async def test_refuses_an_unknown_host(contract: Contract, flavour: Driver) -> None:
@@ -96,9 +108,9 @@ if shipped_after("0.3.1"):
         registration = contract.registration(flavour)
         grant = parse_capability(registration["capability"])
         changes: tuple[dict[str, Any], ...] = (
-            {"hosts": ["www.example.com"]},
-            {"max_blob_mb": 1},
-            {"challenge_above_mb": 0},
+            {"hosts": ["changed.example.com"]},
+            {"max_blob_mb": 63},
+            {"challenge_above_mb": 7},
         )
         for change in changes:
             terms: Any = {**registration["terms"], **change}
@@ -116,7 +128,7 @@ if shipped_after("0.3.1"):
         assert registered.signer.lower() == grant.signer.lower()
         assert registered.pool.lower() == grant.pool_id.lower()
         assert registered.expiry == grant.expiry
-        assert (registered.hosts, registered.max_blob_mb, registered.challenge_above_mb) == (None,) * 3
+        assert _terms(registered) == _signed(contract.registration(flavour)["terms"])
 
     async def test_lists_the_capabilities_in_registration_order(
         contract: Contract, flavour: Driver, client: Driver
@@ -137,6 +149,7 @@ if shipped_after("0.3.1"):
             grants[mine].expiry,
             False,
         )
+        assert _terms(entry) == _signed(c.registration(flavour)["terms"])
 
     async def test_refuses_a_second_capability_from_one_pool_on_one_key(
         contract: Contract, flavour: Driver, client: Driver

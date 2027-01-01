@@ -216,9 +216,21 @@ def fake(mode: Mode) -> tuple[FixtureFile, FakeGateway, Callable[[], None]]:
             int(c["expiry"]),
             bytes.fromhex(c["ownerSignature"].removeprefix("0x")),
         )
-        # The fake checks the shape of the terms signature alone.
-        terms: CapabilityTerms = {"hosts": "any", "signature": "0x" + "5c" * 65}
-        file["capabilities"] = [{"capability": token, "terms": terms} for token in (c["token"], second)]
+        # One with every term set and one with none but `"any"`. The fake checks the shape of the
+        # terms signature alone.
+        signature = "0x" + "5c" * 65
+        file["capabilities"] = [
+            {
+                "capability": c["token"],
+                "terms": {
+                    "hosts": ["www.example.com"],
+                    "max_blob_mb": 64,
+                    "challenge_above_mb": 0,
+                    "signature": signature,
+                },
+            },
+            {"capability": second, "terms": {"hosts": "any", "signature": signature}},
+        ]
         gw.pend(c["signer"])
     return file, gw, listener.close
 

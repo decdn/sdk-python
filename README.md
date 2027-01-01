@@ -204,11 +204,12 @@ The terms (`CapabilityTerms`) are required:
 - `challenge_above_mb` (optional): the size in MiB above which it pays only for
   a client that passed a public gateway's challenge.
 - `signature`: the EIP-712 signature over
-  `CapabilityTerms(address signer,bytes32 poolId,bool anyHost,string[] hosts,uint64[] maxBlobMb,uint64[] challengeAboveMb)`
+  `CapabilityTerms(bytes32 capability,bool anyHost,string[] hosts,uint64[] maxBlobMb,uint64[] challengeAboveMb)`
   (domain `decdn-capability-terms`, version `1`, the chain id, and the
   PaymentPool as the verifying contract) by the key that signed the capability.
-  `anyHost` is true, and `hosts` empty, for `"any"`; an absent limit is an empty
-  list.
+  `capability` is the EIP-712 signing hash of the capability, so the terms serve
+  that capability alone. `anyHost` is true, and `hosts` empty, for `"any"`; an
+  absent limit is an empty list.
 
 The SDK sends the terms as given and signs nothing, so pass them exactly as the
 signer made them. The gateway refuses malformed terms, or terms another key

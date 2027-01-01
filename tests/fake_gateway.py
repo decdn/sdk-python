@@ -88,7 +88,11 @@ _POINTER_BODY = re.compile(
     r'\s*"seq"\s*:\s*([0-9]+)\s*,\s*"signature"\s*:\s*"(0x[0-9a-fA-F]*)"\s*\}\s*'
 )
 _DECDN_REF = re.compile(r"decdn:([0-9a-fA-F]{64})")
-_SCOPE_SIGNATURE = re.compile(r"(?:0x)?(?:[0-9a-fA-F]{2})*")
+_HEX_BYTES = re.compile(r"(?:0x)?(?:[0-9a-fA-F]{2})*")
+_HOST_NAME = re.compile(
+    r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?![0-9]+\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+)
+_MAX_HOSTS = 16
 _SIGNATURE_BYTES = 65
 _U64_MAX = 2**64 - 1
 
@@ -191,9 +195,10 @@ CANNOT_PAY = "the gateway cannot pay right now"
 """The public 503's `error`, for a pull no held capability can pay."""
 API = ("/_delegate", "/_capability", "/_status")
 """The capability API paths, on the bare host of either kind of gateway."""
+_EXPECTED = 'expected {"capability", "terms"}'
 
 
-@dataclass
+@dataclass(eq=False)
 class Registered:
     """A capability a delegate key holds; `signer` and `pool` lowercase."""
 
@@ -201,33 +206,64 @@ class Registered:
     pool: str
     cap: int
     expiry: int
-    # A pull stopped for funding on it: the gateway pays with it no more.
-    spent: bool = False
-    # The namespaces of a namespace scope; `None` for scope `"any"`.
-    namespaces: list[int] | None = None
+    # The terms: the hosts they name (`None` for `"any"`), and the size limits they set.
+    hosts: list[str] | None = None
+    max_blob_mb: int | None = None
+    challenge_above_mb: int | None = None
+
+    def registration(self) -> dict[str, Any]:
+        """The fields both answers of `/_capability` carry; a term not set is absent."""
+        fields = {
+            "challenge_above_mb": self.challenge_above_mb,
+            "expiry": self.expiry,
+            "hosts": self.hosts,
+            "max_blob_mb": self.max_blob_mb,
+            "pool": self.pool,
+            "signer": checksum(self.signer),
+        }
+        return {k: v for k, v in fields.items() if v is not None}
 
 
-def _scope_namespaces(scope: Any) -> list[int] | None | Literal[False]:
-    """The namespaces a well-formed scope names (`None` for `"any"`), or `False` for a malformed one.
+def _terms_shape(terms: Any) -> str | None:
+    """What keeps `terms` from being the JSON shape of signed terms, or `None`.
 
-    A namespace scope is `{"namespaces", "signature"}`: at least one u64 namespace and a signature
-    of hex bytes, `0x` optional. The register handler checks the signature's length after the key
+    The signature is hex bytes, `0x` optional. The register handler checks its length after the key
     and pool checks, as the gateway checks the signature itself there; the fake never checks who
     signed it.
     """
-    if scope == "any":
+    if not isinstance(terms, dict):
+        return "the terms are no object"
+    if unknown := set(terms) - {"hosts", "max_blob_mb", "challenge_above_mb", "signature"}:
+        return f"unknown field {min(unknown)}"
+    hosts = terms.get("hosts")
+    if hosts != "any" and not (isinstance(hosts, list) and all(isinstance(h, str) for h in hosts)):
+        return '"hosts" is "any" or a list of host names'
+    for name in ("max_blob_mb", "challenge_above_mb"):
+        limit = terms.get(name)
+        if limit is not None and (type(limit) is not int or not 0 <= limit <= _U64_MAX):
+            return f"{name} is no u64"
+    signature = terms.get("signature")
+    if not isinstance(signature, str) or _HEX_BYTES.fullmatch(signature) is None:
+        return "the signature is no hex"
+    return None
+
+
+def _terms_refusal(terms: dict[str, Any]) -> str | None:
+    """Why the gateway refuses well-shaped `terms`, their signature aside, or `None`."""
+    if terms.get("max_blob_mb") == 0:
+        return "max_blob_mb is 1 or more"
+    hosts = terms["hosts"]
+    if hosts == "any":
         return None
-    if not isinstance(scope, dict) or set(scope) != {"namespaces", "signature"}:
-        return False
-    namespaces = scope["namespaces"]
-    signature = scope["signature"]
-    if not isinstance(namespaces, list) or len(namespaces) == 0:
-        return False
-    if not all(isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= _U64_MAX for n in namespaces):
-        return False
-    if not isinstance(signature, str) or _SCOPE_SIGNATURE.fullmatch(signature) is None:
-        return False
-    return list(namespaces)
+    if len(hosts) == 0:
+        return 'the terms name at least one host, or "any"'
+    if len(hosts) > _MAX_HOSTS:
+        return (
+            f"the terms name at most {_MAX_HOSTS} hosts, not {len(hosts)}: "
+            "sign another capability for the others"
+        )
+    bad = next((h for h in hosts if _HOST_NAME.fullmatch(h) is None), None)
+    return None if bad is None else f"a host is a lowercase DNS name with no port, not {_stringify(bad)}"
 
 
 def checksum(address: str) -> str:
@@ -302,9 +338,15 @@ class FakeGateway:
         self.pending: str | None = None
         # Capabilities in registration order: within a rank, the order the gateway pays with them.
         self.capabilities: list[Registered] = []
-        # Pools, lowercase, whose pulls stop for funding: a capability from one is retired and the
-        # next one pays.
+        # Pools, lowercase, whose pulls stop for funding: the next capability takes the pull, and one
+        # from such a pool pays last from then on.
         self.unfunded_pools: set[str] = set()
+        # The capability that paid each pull, in order.
+        self.paid: list[Registered] = []
+        # The capabilities that pay last after a funding stop, in the order they stopped: by the
+        # pointer's host the request was on, and under `None` for every other request. A gateway
+        # makes one that stopped on more than 16 hosts pay last on all of them; the fake does not.
+        self._stopped: dict[str | None, list[Registered]] = {}
         # The deployment pointers are verified on (public).
         self.pointer_domain: PointerDomain | None = None
         # Namespace owners on that deployment, lowercase.
@@ -357,15 +399,13 @@ class FakeGateway:
         signer: str = "0x" + "22" * 20,
         cap: int = 10_000_000,
         expiry: int = 1_900_000_000,
-        namespaces: list[int] | None = None,
+        hosts: list[str] | None = None,
     ) -> Registered:
         """Hold a capability as if it were registered, after any the fake holds; return it.
 
-        `namespaces` scopes it to those namespaces; `None` is scope `"any"`.
+        `hosts` are the hosts its terms name; `None` is `"any"`.
         """
-        held = Registered(
-            signer=signer.lower(), pool=pool.lower(), cap=cap, expiry=expiry, namespaces=namespaces
-        )
+        held = Registered(signer=signer.lower(), pool=pool.lower(), cap=cap, expiry=expiry, hosts=hosts)
         self.keys.add(held.signer)
         self.capabilities.append(held)
         return held
@@ -493,36 +533,49 @@ class FakeGateway:
             },
         )
 
-    def _pay(self, uri: DecdnUri, pointer: int | None = None) -> httpx.Response | None:
+    def _pay(
+        self, uri: DecdnUri, pointer: int | None = None, *, lookup: bool = False
+    ) -> httpx.Response | None:
         """Pay the pull of `uri`: `None` when the cache holds it or a held capability pays.
 
         `pointer` is the namespace whose pointer serves the request on a public gateway (`None`
-        for any other request); a loopback gateway goes by the namespace `uri` names. A funding
-        stop on the paying capability's pool retires it, and the next one takes the request. When
-        none can, the refusal.
+        for any other request). When a pull stops for funding on a capability, the next one takes
+        the request, and the stopped one pays last on that host until a pull it pays for there ends
+        whole, which a size `lookup` does not. When none can pay, the refusal.
         """
         if uri.kind == "blob" and uri.hash in self.cached:
             return None
-        namespace = uri.namespace if self.mode == "loopback" else pointer
+        if uri.hash in self.unfunded:
+            return self._cannot_pay(uri)
+        whole = not lookup and uri.hash in self.blobs and uri.hash not in self.truncated
+        # Terms name a host with no port.
+        host = None if pointer is None else f"{pointer}.{self.host.split(':')[0]}"
         unfunded = {p.lower() for p in self.unfunded_pools}
-        while (held := self._paying(namespace)) is not None:
-            if held.pool not in unfunded:
-                return None
-            held.spent = True
+        stopped = self._stopped.setdefault(host, [])
+        for held in self._paying(host):
+            stops = held.pool in unfunded
+            if held in stopped and (stops or whole):
+                stopped.remove(held)
+            if stops:
+                stopped.append(held)
+                continue
+            self.paid.append(held)
+            return None
         return self._cannot_pay(uri)
 
-    def _paying(self, namespace: int | None) -> Registered | None:
-        """The capability the next pull pays with, for a request of `namespace` (or `None`).
+    def _paying(self, host: str | None) -> list[Registered]:
+        """The capabilities that may pay for a request, outside the expiry margin, in order of payment.
 
-        Among those not spent and outside the expiry margin: the earliest registered scoped to
-        `namespace`, else the earliest registered with scope `"any"`. A capability scoped to other
-        namespaces never pays.
+        On a loopback gateway, every one as registered. On a public one, those whose terms name
+        `host`, then those for any host. After them, those that stopped for funding on `host`.
         """
         deadline = int(time.time()) + EXPIRY_MARGIN_SECS
-        usable = [r for r in self.capabilities if not r.spent and r.expiry > deadline]
-        scoped = (r for r in usable if r.namespaces is not None and namespace in r.namespaces)
-        unscoped = (r for r in usable if r.namespaces is None)
-        return next(scoped, None) or next(unscoped, None)
+        usable = [r for r in self.capabilities if r.expiry > deadline]
+        if self.mode == "public":
+            named = [r for r in usable if r.hosts is not None and host in r.hosts]
+            usable = named + [r for r in usable if r.hosts is None]
+        stopped = self._stopped.get(host, [])
+        return [r for r in usable if r not in stopped] + [r for r in stopped if r in usable]
 
     def _cannot_pay(self, uri: DecdnUri) -> httpx.Response:
         """The answer when nothing can pay for `uri`: 402 text (loopback) or 503 JSON (public)."""
@@ -589,43 +642,35 @@ class FakeGateway:
         """The capabilities `GET /_capability` lists: unexpired, in registration order."""
         now = int(time.time())
         return [
-            {
-                "cap": r.cap,
-                "expiry": r.expiry,
-                **({} if r.namespaces is None else {"namespaces": r.namespaces}),
-                "pool": r.pool,
-                "signer": checksum(r.signer),
-                "spent": r.spent,
-            }
-            for r in self.capabilities
-            if r.expiry > now
+            {"cap": r.cap, **r.registration(), "spent": False} for r in self.capabilities if r.expiry > now
         ]
 
     def _register(self, req: httpx.Request) -> httpx.Response:
-        """`PUT /_capability`: a key the gateway holds takes the capability, one per pool, with the
-        scope it pays for."""
+        """`PUT /_capability`: a key the gateway holds takes the capability, one per pool, under
+        its signed terms."""
         body = _body_text(req)
         if _js_length(body) > MAX_BODY:
             return _text(413, "body too large\n")
         try:
             request = json.loads(body, parse_constant=_no_constant)
         except (ValueError, RecursionError) as e:
-            return _text(422, f'expected {{"capability","scope"}}: {e}\n')
-        # The body names the capability and its scope, and nothing else.
-        if not isinstance(request, dict) or set(request) != {"capability", "scope"}:
-            return _text(422, 'expected {"capability","scope"}\n')
-        capability = request["capability"]
+            return _text(422, f"{_EXPECTED}: {e}\n")
+        # The body names the capability and its terms, and nothing else.
+        if not isinstance(request, dict) or set(request) != {"capability", "terms"}:
+            return _text(422, f"{_EXPECTED}: a field is missing or unknown\n")
+        capability, terms = request["capability"], request["terms"]
         if not isinstance(capability, str):
-            return _text(422, 'expected {"capability","scope"}\n')
-        namespaces = _scope_namespaces(request["scope"])
-        if namespaces is False:
-            return _text(422, 'expected a scope of "any" or {"namespaces","signature"}\n')
+            return _text(422, f"{_EXPECTED}: the capability is no string\n")
+        if (wrong := _terms_shape(terms)) is not None:
+            return _text(422, f"{_EXPECTED}: {wrong}\n")
+        if (refusal := _terms_refusal(terms)) is not None:
+            return _text(422, f"{refusal}\n")
         try:
             grant = parse_capability(capability.strip())
         except DecdnError as e:
             return _text(422, f"{e}\n")
         if grant.spending_cap == 0:
-            return _text(422, "the capability's cap is 0\n")
+            return _text(422, "the capability's cap is zero\n")
         if grant.expiry <= int(time.time()) + EXPIRY_MARGIN_SECS:
             return _text(422, "the capability expires inside the expiry margin\n")
         signer = grant.signer.lower()
@@ -637,29 +682,21 @@ class FakeGateway:
                 409,
                 "that key already holds a capability from this pool: get a new key from GET /_delegate\n",
             )
-        signature = request["scope"]["signature"] if namespaces is not None else ""
-        if namespaces is not None and len(signature.removeprefix("0x")) != 2 * _SIGNATURE_BYTES:
-            return _text(422, "the scope signature is malformed\n")
-        self.capabilities.append(
-            Registered(
-                signer=signer,
-                pool=pool,
-                cap=grant.spending_cap,
-                expiry=grant.expiry,
-                namespaces=namespaces,
-            )
+        if len(terms["signature"].removeprefix("0x")) != 2 * _SIGNATURE_BYTES:
+            return _text(422, "the terms signature is malformed\n")
+        held = Registered(
+            signer=signer,
+            pool=pool,
+            cap=grant.spending_cap,
+            expiry=grant.expiry,
+            hosts=None if terms["hosts"] == "any" else terms["hosts"],
+            max_blob_mb=terms.get("max_blob_mb"),
+            challenge_above_mb=terms.get("challenge_above_mb"),
         )
+        self.capabilities.append(held)
         if self.pending == signer:
             self.pending = None
-        return _json(
-            201,
-            {
-                "expiry": grant.expiry,
-                **({} if namespaces is None else {"namespaces": namespaces}),
-                "pool": pool,
-                "signer": checksum(signer),
-            },
-        )
+        return _json(201, held.registration())
 
     def _put_pointer(self, req: httpx.Request) -> httpx.Response:
         body = _body_text(req)
@@ -748,7 +785,7 @@ class FakeGateway:
                 uri = parse_uri(f"decdn:{rest}{search}")
             except DecdnError as e:
                 return _text(400, f"{e}\n")
-            # A capability scoped to the site's pointer pays for the pointer's own bundle alone.
+            # A capability for the site's host pays for its pointer's own bundle alone.
             pointer = site.pointer if uri.hash == site.hash else None
             # A request with no `Sec-Fetch-Mode` is taken as a navigation.
             navigation = req.headers.get("sec-fetch-mode", "navigate") == "navigate"
@@ -821,11 +858,9 @@ class FakeGateway:
         data = self.blobs.get(uri.hash)
         # The empty root is empty, with no proof.
         if uri.hash not in self._proven and (data is None or len(data) != 0):
-            refused = self._pay(uri, pointer)
+            refused = self._pay(uri, pointer, lookup=True)
             if refused is not None:
                 return refused
-            if uri.hash in self.unfunded:
-                return self._cannot_pay(uri)
             if data is None:
                 return _text(404, "not found\n")
             self._proven.add(uri.hash)
@@ -849,8 +884,6 @@ class FakeGateway:
         refused = self._pay(uri, pointer)
         if refused is not None:
             return refused
-        if uri.hash in self.unfunded:
-            return self._cannot_pay(uri)
         if uri.kind == "blob":
             # The gateway proves a raw blob's size before it answers, so a raw blob answers as a
             # sized entry does.

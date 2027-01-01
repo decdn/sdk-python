@@ -274,12 +274,11 @@ async def test_maps_a_pull_no_capability_can_pay_to_payment_required(flavour: Dr
     assert e.fallback_uri == f"decdn:{blob}"
 
 
-async def test_reads_a_namespaced_uri_on_a_capability_scoped_to_its_namespace(flavour: Driver) -> None:
+async def test_reads_the_manifest_of_a_namespaced_uri_under_its_namespace(flavour: Driver) -> None:
     fake = FakeGateway("loopback")
     bundle = fake.add_bundle({"a.txt": "x"})
-    fake.grant(namespaces=[7])
-    # Each call reads the manifest under the URI's namespace, so the scoped capability pays. A new
-    # client starts with an empty manifest cache.
+    fake.grant()
+    # A new client starts with an empty manifest cache.
     manifest = f"{fake.url}/{bundle.hash}?ns=7"
     for name, arg in (
         ("manifest", f"decdn:{bundle.hash}?ns=7"),
@@ -294,9 +293,6 @@ async def test_reads_a_namespaced_uri_on_a_capability_scoped_to_its_namespace(fl
     r = await c.get(f"decdn:{bundle.hash}/a.txt?ns=7")
     assert r.verified is True
     assert await c.read(r) == b"x"
-    # Without the namespace, nothing can pay for the manifest.
-    c = await flavour.open(fake)
-    await rejects(c.get(f"decdn:{bundle.hash}/a.txt"), "PAYMENT_REQUIRED")
 
 
 async def test_retries_once_after_retry_after_when_asked(
@@ -602,7 +598,7 @@ def test_pays_a_raw_blobs_proof_once_under_a_sites_decdn_too() -> None:
             assert r.status_code == 200
             assert r.headers.get("content-length") == "11"
             # A proven size answers with nothing that can pay.
-            fake.capabilities[0].spent = True
+            fake.unfunded_pools.add(fake.capabilities[0].pool)
 
 
 async def test_answers_the_empty_blob_with_no_proof(flavour: Driver) -> None:

@@ -1,5 +1,6 @@
 import json
 import time
+from typing import Any
 
 import httpx
 import pytest
@@ -19,9 +20,13 @@ from tests.fake_gateway import (
     NO_CAPABILITY,
     NO_FETCH_SITE,
     FakeGateway,
+    Registered,
     checksum,
 )
 from tests.support.host_transport import AsyncHostTransport, HostTransport
+
+# Terms for any host; the fake checks the shape of their signature alone.
+ANY = {"hosts": "any", "signature": "0x" + "ab" * 65}
 
 
 def client(fake: FakeGateway, *, follow: bool = False) -> httpx.Client:
@@ -320,17 +325,17 @@ def test_loopback_pays_with_the_first_usable_capability_in_registration_order() 
         r = c.get(f"{fake.url}/{h}")
         assert (r.status_code, r.text) == (402, f"{NO_CAPABILITY}\n")
         assert r.headers["content-type"] == "text/plain; charset=utf-8"
-        # Inside the expiry margin, spent, then one whose pool stops for funding: the fourth pays.
-        near = fake.grant("0x" + "01" * 32, expiry=int(time.time()) + EXPIRY_MARGIN_SECS)
-        spent = fake.grant("0x" + "02" * 32)
-        spent.spent = True
-        drained = fake.grant("0x" + "03" * 32)
+        # Inside the expiry margin, then one whose pool stops for funding: the third pays.
+        fake.grant("0x" + "01" * 32, expiry=int(time.time()) + EXPIRY_MARGIN_SECS)
+        drained = fake.grant("0x" + "02" * 32)
         fake.unfunded_pools.add(drained.pool)
-        paying = fake.grant("0x" + "04" * 32)
+        paying = fake.grant("0x" + "03" * 32)
         r = c.get(f"{fake.url}/{h}")
         assert (r.status_code, r.content) == (200, b"hello")
-        assert [g.spent for g in (near, spent, drained, paying)] == [False, True, True, False]
-        paying.spent = True
+        assert fake.paid == [paying]
+        # The gateway keeps the one that stopped, and lists none as spent.
+        assert [e["spent"] for e in c.get(f"{fake.url}/_capability").json()] == [False] * 3
+        fake.unfunded_pools.add(paying.pool)
         assert c.get(f"{fake.url}/{h}").status_code == 402
         # A blob the cache holds whole costs no pull, so it needs no capability.
         fake.cached.add(h)
@@ -338,44 +343,104 @@ def test_loopback_pays_with_the_first_usable_capability_in_registration_order() 
         assert (r.status_code, r.content) == (200, b"hello")
 
 
-def test_loopback_pays_a_namespace_with_a_capability_scoped_to_it_first() -> None:
+def test_loopback_pays_last_with_a_capability_whose_pull_stopped_for_funding() -> None:
+    fake = FakeGateway("loopback")
+    h = fake.add_blob("hello")
+    cut = fake.add_blob("cut short")
+    fake.truncated.add(cut)
+    a, b = fake.grant("0x" + "0a" * 32), fake.grant("0x" + "0b" * 32)
+    with client(fake) as c:
+
+        def payer(hash_: str = h) -> Registered:
+            c.get(f"{fake.url}/{hash_}")
+            return fake.paid[-1]
+
+        fake.unfunded_pools.add(a.pool)
+        assert payer() is b
+        # With USDC in its pool again, it still pays after the other.
+        fake.unfunded_pools.clear()
+        assert payer() is b
+        # Both stop: the one that stopped first takes the next pull.
+        fake.unfunded_pools.update((a.pool, b.pool))
+        assert c.get(f"{fake.url}/{h}").status_code == 402
+        fake.unfunded_pools.clear()
+        with pytest.raises(httpx.TransportError):
+            c.get(f"{fake.url}/{cut}")
+        assert fake.paid[-1] is b
+        # The cut pull gave it no place back, so a new capability pays before it.
+        d = fake.grant("0x" + "0d" * 32)
+        assert payer() is d
+        # A whole one does.
+        fake.unfunded_pools.add(d.pool)
+        assert payer() is b
+        fake.grant("0x" + "0e" * 32)
+        assert payer() is b
+
+
+def test_public_keeps_an_order_of_payment_for_each_host() -> None:
+    fake = FakeGateway("public", host="decdn.test:8484")
+    m = fake.add_bundle({"a.txt": "x"})
+    fake.pointers[7] = m.hash
+    fake.pointers[8] = m.hash
+    scoped = fake.grant("0x" + "01" * 32, hosts=["7.decdn.test", "8.decdn.test"])
+    anything = fake.grant("0x" + "02" * 32)
+    with client(fake) as c:
+
+        def payer(namespace: int) -> Registered:
+            assert c.get(f"http://{namespace}.decdn.test:8484/a.txt").text == "x"
+            return fake.paid[-1]
+
+        assert payer(7) is scoped
+        fake.unfunded_pools.add(scoped.pool)
+        assert payer(7) is anything
+        fake.unfunded_pools.clear()
+        assert payer(7) is anything
+        assert payer(8) is scoped
+
+
+def test_loopback_ignores_the_hosts_a_capability_names() -> None:
     fake = FakeGateway("loopback")
     h = fake.add_blob("hello")
     with client(fake) as c:
-        scoped = fake.grant("0x" + "01" * 32, namespaces=[7])
-        # A capability scoped to other namespaces pays for nothing else.
-        assert c.get(f"{fake.url}/{h}").status_code == 402
-        assert c.get(f"{fake.url}/{h}?ns=8").status_code == 402
-        assert c.get(f"{fake.url}/{h}?ns=7").content == b"hello"
-        # Registered after the unscoped one, the scoped one still pays first for its namespace: a
-        # funding stop on its pool retires it, and the unscoped one takes the request.
-        scoped.spent = False
+        scoped = fake.grant("0x" + "01" * 32, hosts=["www.example.com"])
         anything = fake.grant("0x" + "02" * 32)
-        fake.capabilities.reverse()
+        assert c.get(f"{fake.url}/{h}").content == b"hello"
+        # The first registered pays first: when its pull stops for funding, the next one takes the
+        # request.
         fake.unfunded_pools.add(scoped.pool)
-        assert c.get(f"{fake.url}/{h}?ns=7").content == b"hello"
-        assert (scoped.spent, anything.spent) == (True, False)
+        assert c.get(f"{fake.url}/{h}").content == b"hello"
+        assert fake.paid == [scoped, anything]
 
 
-def test_public_pays_with_a_scoped_capability_only_where_its_pointer_serves() -> None:
+def test_public_pays_with_a_capability_that_names_hosts_only_on_those_hosts() -> None:
     fake = FakeGateway("public")
     m = fake.add_bundle({"a.txt": "x"})
     other = fake.add_blob("other")
     fake.pointers[7] = m.hash
-    fake.grant(namespaces=[7])
+    fake.pointers[8] = m.hash
+    scoped = fake.grant("0x" + "01" * 32, hosts=["7.decdn.test"])
     label = hash_to_base32(m.hash)
     page = {"sec-fetch-mode": "cors"}
     with client(fake) as c:
         assert c.get("http://7.decdn.test/a.txt").text == "x"
         assert c.get(f"http://7.decdn.test/_decdn/{m.hash}/a.txt", headers=page).text == "x"
-        # The pointer's namespace pays for its own bundle alone, and only on its host.
+        # It pays for the bundle the host's pointer names alone, and only on that host.
         for url in (
             f"http://7.decdn.test/_decdn/{other}",
+            "http://8.decdn.test/a.txt",
             f"{fake.url}/{other}",
             f"http://{label}.decdn.test/a.txt",
             f"http://7-{label}.decdn.test/a.txt",
         ):
             assert c.get(url, headers=page).status_code == 503, url
+        # Registered after one for any host, it still pays first on its host.
+        anything = fake.grant("0x" + "02" * 32)
+        fake.capabilities.reverse()
+        assert c.get("http://7.decdn.test/a.txt").text == "x"
+        assert fake.paid[-1] is scoped
+        fake.unfunded_pools.add(scoped.pool)
+        assert c.get("http://7.decdn.test/a.txt").text == "x"
+        assert fake.paid[-1] is anything
 
 
 def test_public_nothing_pays_503_json_and_retry_after() -> None:
@@ -396,11 +461,13 @@ def test_public_nothing_pays_503_json_and_retry_after() -> None:
         assert c.get(f"{fake.url}/{h}").content == b"0123456789"
         held = fake.grant()
         assert c.get(f"{site}/a.txt").text == "x"
-        # A pull no capability can pay leaves the capabilities usable.
+        # A pull no capability can pay leaves the capabilities in their place.
         fake.unfunded.add(h)
         fake.cached.clear()
         assert c.get(f"{fake.url}/{h}").status_code == 503
-        assert held.spent is False
+        fake.grant("0x" + "02" * 32)
+        assert c.get(f"{site}/a.txt").text == "x"
+        assert fake.paid[-1] is held
 
 
 def test_public_capability_api_on_the_bare_host() -> None:
@@ -411,7 +478,7 @@ def test_public_capability_api_on_the_bare_host() -> None:
         assert r.status_code == 200
         assert r.headers["access-control-allow-origin"] == "*"
         fake.pend(cap["signer"])
-        r = c.put(f"{fake.url}/_capability", content=json.dumps({"capability": cap["token"], "scope": "any"}))
+        r = c.put(f"{fake.url}/_capability", content=json.dumps({"capability": cap["token"], "terms": ANY}))
         assert r.status_code == 201
         listed = c.get(f"{fake.url}/_capability").json()
         assert [e["pool"] for e in listed] == [cap["poolId"]]
@@ -431,7 +498,7 @@ def test_delegate_register_list_409s() -> None:
     cap = fixture_json("capability")
     signer = cap["signer"]
     fake = FakeGateway("loopback")
-    body = json.dumps({"capability": cap["token"], "scope": "any"})
+    body = json.dumps({"capability": cap["token"], "terms": ANY})
     with client(fake) as c:
         # The API takes no token.
         r = c.get(f"{fake.url}/_delegate")
@@ -454,20 +521,26 @@ def test_delegate_register_list_409s() -> None:
             409,
             "that key already holds a capability from this pool: get a new key from GET /_delegate\n",
         )
-        # The same key takes a capability from another pool, scoped to namespaces it echoes.
+        # The same key takes a capability from another pool, under terms it echoes.
         other = issue(cap, pool="0x" + "c4" * 32)
-        scope = {"namespaces": [7, 2**64 - 1], "signature": "0x" + "ab" * 65}
-        r = c.put(f"{fake.url}/_capability", content=json.dumps({"capability": other, "scope": scope}))
+        terms = {
+            "hosts": ["www.example.com", "7.decdn.link"],
+            "max_blob_mb": 64,
+            "challenge_above_mb": 0,
+            "signature": "0x" + "ab" * 65,
+        }
+        r = c.put(f"{fake.url}/_capability", content=json.dumps({"capability": other, "terms": terms}))
         assert (r.status_code, r.text) == (
             201,
-            f'{{"expiry":1900000000,"namespaces":[7,18446744073709551615],"pool":"0x{"c4" * 32}",'
-            f'"signer":"{checksum(signer)}"}}',
+            '{"challenge_above_mb":0,"expiry":1900000000,"hosts":["www.example.com","7.decdn.link"],'
+            f'"max_blob_mb":64,"pool":"0x{"c4" * 32}","signer":"{checksum(signer)}"}}',
         )
         listed = c.get(f"{fake.url}/_capability")
         assert listed.text == (
             f'[{{"cap":10000000,"expiry":1900000000,"pool":"{cap["poolId"]}",'
             f'"signer":"{checksum(signer)}","spent":false}},'
-            f'{{"cap":10000000,"expiry":1900000000,"namespaces":[7,18446744073709551615],'
+            '{"cap":10000000,"challenge_above_mb":0,"expiry":1900000000,'
+            '"hosts":["www.example.com","7.decdn.link"],"max_blob_mb":64,'
             f'"pool":"0x{"c4" * 32}","signer":"{checksum(signer)}","spent":false}}]'
         )
         # Expired capabilities drop out of the list.
@@ -486,65 +559,100 @@ def test_register_422s() -> None:
         with client(fake) as c:
             return c.put(f"{fake.url}/_capability", content=body)
 
-    # No scope.
-    r = put(json.dumps({"capability": cap["token"]}))
-    assert (r.status_code, r.text) == (422, 'expected {"capability","scope"}\n')
-    r = put(json.dumps({"capability": cap["token"], "scope": "any", "extra": 1}))
-    assert (r.status_code, r.text) == (422, 'expected {"capability","scope"}\n')
-    assert put('{"scope":"any"}').status_code == 422
-    assert put('{"capability":7,"scope":"any"}').status_code == 422
-    assert put("nope").status_code == 422
     sig = "0x" + "ab" * 65
-    for scope in (
-        "example.com",
-        None,
-        {"namespaces": [], "signature": sig},
-        {"namespaces": [2**64], "signature": sig},
-        {"namespaces": [True], "signature": sig},
-        {"namespaces": ["7"], "signature": sig},
-        {"namespaces": [7], "signature": "0xabc"},
-        {"namespaces": [7], "signature": "0xzz"},
-        {"namespaces": [7], "signature": 7},
-        {"namespaces": [7]},
-        {"namespaces": [7], "signature": sig, "extra": 1},
+    for body in (
+        "nope",
+        "[]",
+        json.dumps({"capability": cap["token"]}),
+        json.dumps({"capability": cap["token"], "terms": ANY, "extra": 1}),
+        json.dumps({"capability": cap["token"], "terms": ANY, "scope": "any"}),
+        json.dumps({"terms": ANY}),
+        json.dumps({"capability": 7, "terms": ANY}),
     ):
-        r = put(json.dumps({"capability": cap["token"], "scope": scope}))
-        assert (r.status_code, r.text) == (
-            422,
-            'expected a scope of "any" or {"namespaces","signature"}\n',
-        ), scope
-    assert put(json.dumps({"capability": "dcap1:AAAA", "scope": "any"})).status_code == 422
-    r = put(json.dumps({"capability": issue(cap, cap_=0), "scope": "any"}))
-    assert (r.status_code, r.text) == (422, "the capability's cap is 0\n")
+        r = put(body)
+        assert r.status_code == 422, body
+        assert r.text.startswith('expected {"capability", "terms"}: '), body
+    for terms in (
+        "any",
+        None,
+        {"hosts": "any"},
+        {"signature": sig},
+        {"hosts": "every", "signature": sig},
+        {"hosts": {"namespaces": [7]}, "signature": sig},
+        {"hosts": [7], "signature": sig},
+        {"hosts": "any", "signature": "0xabc"},
+        {"hosts": "any", "signature": "0xzz"},
+        {"hosts": "any", "signature": 7},
+        {"hosts": "any", "signature": sig, "extra": 1},
+        {"hosts": "any", "signature": sig, "max_blob_mb": -1},
+        {"hosts": "any", "signature": sig, "max_blob_mb": 2**64},
+        {"hosts": "any", "signature": sig, "max_blob_mb": True},
+        {"hosts": "any", "signature": sig, "challenge_above_mb": "0"},
+        {"hosts": "any", "signature": sig, "challenge_above_mb": 1.5},
+    ):
+        r = put(json.dumps({"capability": cap["token"], "terms": terms}))
+        assert r.status_code == 422, terms
+        assert r.text.startswith('expected {"capability", "terms"}: '), terms
+    refusals: list[tuple[dict[str, Any], str]] = [
+        ({"hosts": "any", "max_blob_mb": 0}, "max_blob_mb is 1 or more\n"),
+        ({"hosts": []}, 'the terms name at least one host, or "any"\n'),
+        (
+            {"hosts": [f"h{i}.example.com" for i in range(17)]},
+            "the terms name at most 16 hosts, not 17: sign another capability for the others\n",
+        ),
+        *(
+            (
+                {"hosts": ["www.example.com", host]},
+                f'a host is a lowercase DNS name with no port, not "{host}"\n',
+            )
+            for host in (
+                "",
+                "example",
+                "WWW.example.com",
+                "example.com.",
+                "example.com:80",
+                "*.example.com",
+                "-a.example.com",
+                "10.0.0.1",
+                "a" * 64 + ".com",
+            )
+        ),
+    ]
+    for refused, text in refusals:
+        r = put(json.dumps({"capability": cap["token"], "terms": {**refused, "signature": sig}}))
+        assert (r.status_code, r.text) == (422, text), refused
+    assert put(json.dumps({"capability": "dcap1:AAAA", "terms": ANY})).status_code == 422
+    r = put(json.dumps({"capability": issue(cap, cap_=0), "terms": ANY}))
+    assert (r.status_code, r.text) == (422, "the capability's cap is zero\n")
     soon = int(time.time()) + EXPIRY_MARGIN_SECS
-    r = put(json.dumps({"capability": issue(cap, expiry=soon), "scope": "any"}))
+    r = put(json.dumps({"capability": issue(cap, expiry=soon), "terms": ANY}))
     assert (r.status_code, r.text) == (422, "the capability expires inside the expiry margin\n")
-    assert put(json.dumps({"capability": cap["token"] + " " * 70_000, "scope": "any"})).status_code == 413
+    assert put(json.dumps({"capability": cap["token"] + " " * 70_000, "terms": ANY})).status_code == 413
     assert fake.capabilities == []
 
 
-def test_register_checks_a_scope_signatures_length_after_the_key_and_pool() -> None:
+def test_register_checks_the_terms_signature_after_the_key_and_pool() -> None:
     cap = fixture_json("capability")
     fake = FakeGateway("loopback")
-    short = {"namespaces": [7], "signature": "0x" + "ab" * 64}
+    short = {"hosts": "any", "signature": "0x" + "ab" * 64}
 
-    def put(capability: str, scope: object) -> httpx.Response:
+    def put(capability: str, terms: object) -> httpx.Response:
         with client(fake) as c:
             return c.put(
-                f"{fake.url}/_capability", content=json.dumps({"capability": capability, "scope": scope})
+                f"{fake.url}/_capability", content=json.dumps({"capability": capability, "terms": terms})
             )
 
     # A key the gateway does not hold: 409 before the signature is read.
     assert put(cap["token"], short).status_code == 409
     fake.pend(cap["signer"])
     r = put(cap["token"], short)
-    assert (r.status_code, r.text) == (422, "the scope signature is malformed\n")
-    assert put(cap["token"], "any").status_code == 201
+    assert (r.status_code, r.text) == (422, "the terms signature is malformed\n")
+    assert put(cap["token"], ANY).status_code == 201
     # A pool the key already holds: 409 before the signature is read.
     assert put(cap["token"], short).status_code == 409
     # Hex with no `0x` is a signature too.
-    r = put(issue(cap, pool="0x" + "c4" * 32), {"namespaces": [7], "signature": "ab" * 65})
-    assert r.status_code == 201
+    other = issue(cap, pool="0x" + "c4" * 32)
+    assert put(other, {"hosts": "any", "signature": "ab" * 65}).status_code == 201
     assert len(fake.capabilities) == 2
 
 
@@ -702,7 +810,7 @@ async def test_listen_serves_an_async_client() -> None:
             r = await c.get(f"{fake.url}/{h}")
             assert (r.status_code, r.content) == (200, b"hello")
             r = await c.put(
-                f"{fake.url}/_capability", content=json.dumps({"capability": "nope", "scope": "any"})
+                f"{fake.url}/_capability", content=json.dumps({"capability": "nope", "terms": ANY})
             )
             assert r.status_code == 422
     finally:

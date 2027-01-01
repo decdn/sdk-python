@@ -157,9 +157,10 @@ async with AsyncClient("https://decdn.link") as client:
 ```
 
 A public gateway pays with the capabilities its operator registered on it, in
-the order they were registered; a capability scoped to namespaces pays only on
-the host of a namespace whose pointer serves the request
-([appendix-gateway § Scope](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#scope)). When none can pay, a request the gateway must
+the order they were registered; a capability whose signed terms name hosts pays
+only on those hosts, and there before one for any host. One whose pull stopped
+for funding pays last, until a pull it pays for ends whole
+([appendix-gateway § Order of payment](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#order-of-payment)). When none can pay, a request the gateway must
 pull fails with `PAYMENT_REQUIRED`, carrying `retry_after_secs` and the
 `fallback_uri` to fetch with a paying client of your own; a response its cache
 holds whole still comes, at no cost.
@@ -172,41 +173,53 @@ too; leaving the block closes the connection if the body was not read.
 A loopback gateway pays with capabilities a pool owner issued to its delegate
 keys. The gateway holds one pending key: `delegate()` returns the same address
 until a capability claims it, and a fresh key after that. Have the owner
-assign the pending key, then register the capability with the scope it pays
-for:
+assign the pending key, then register the capability with its signed terms:
 
 ```python
-from decdn import AsyncClient, Client, NamespaceScope
+import json
+
+from decdn import AsyncClient, CapabilityTerms, Client
 
 with Client("http://127.0.0.1:8484") as client:
     delegate = client.loopback.delegate()
-    # The pool owner: decdn pool assign --pool <id> --signer <delegate.address> ...
-    client.loopback.register_capability("dcap1:...", "any")
+    # The pool owner: decdn pool assign --pool <id> --signer <delegate.address> --any-host ...
+    # It prints the registration on the line that starts with "{".
+    registration = '{"capability":"dcap1:...","terms":{"hosts":"any","signature":"0x..."}}'
+    client.loopback.register_capability(**json.loads(registration))
     r = client.get("decdn:<64 hex>")
 
 async with AsyncClient("http://127.0.0.1:8484") as client:
     delegate = await client.loopback.delegate()
-    scope = NamespaceScope(namespaces=(7, 9), signature="0x...")
-    await client.loopback.register_capability("dcap1:...", scope)
-    r = await client.get("decdn:<64 hex>?ns=7")
+    terms: CapabilityTerms = {"hosts": ["www.example.com"], "max_blob_mb": 64, "signature": "0x..."}
+    await client.loopback.register_capability("dcap1:...", terms)
+    r = await client.get("decdn:<64 hex>")
 ```
 
-The scope is required. `"any"` pays for any content. A `NamespaceScope` pays
-only for requests that name one of its namespaces (`?ns=<id>` in the `decdn:`
-URI, or a site host `<ns>.<label>.localhost`), and carries the pool owner's
-EIP-712 signature over `CapabilityScope(address signer,bytes32 poolId,uint256[] namespaces)`
-(domain `decdn-capability-scope`, version `1`, the chain id, and the
-PaymentPool as the verifying contract;
-[appendix-gateway § Scope](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#scope)). The SDK sends the signature as given;
-the gateway checks it and refuses a malformed scope or a signature that does
-not recover the pool's owner with `UNPROCESSABLE`. A request that names no
-namespace is paid only by `"any"` capabilities.
+The terms (`CapabilityTerms`) are required:
+
+- `hosts`: `"any"`, or the 1 to 16 lowercase DNS names whose requests the
+  capability pays for on a public gateway. A loopback gateway pays for every
+  request, whatever hosts the terms name.
+- `max_blob_mb` (optional): the largest object it pays for, in MiB.
+- `challenge_above_mb` (optional): the size in MiB above which it pays only for
+  a client that passed a public gateway's challenge.
+- `signature`: the EIP-712 signature over
+  `CapabilityTerms(address signer,bytes32 poolId,bool anyHost,string[] hosts,uint64[] maxBlobMb,uint64[] challengeAboveMb)`
+  (domain `decdn-capability-terms`, version `1`, the chain id, and the
+  PaymentPool as the verifying contract) by the key that signed the capability.
+  `anyHost` is true, and `hosts` empty, for `"any"`; an absent limit is an empty
+  list.
+
+The SDK sends the terms as given and signs nothing, so pass them exactly as the
+signer made them. The gateway refuses malformed terms, or terms another key
+signed, with `UNPROCESSABLE`
+([appendix-gateway § Capabilities](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#capabilities)).
 
 A key holds one capability per pool, and capabilities from several pools.
 `client.loopback.capabilities()` lists what the gateway holds in registration
-order. A request goes to the first registered one that is not spent, not near
-its expiry, and scoped to the namespace it names; failing that, to the first
-such `"any"` one. When none can pay, a request the gateway must pull fails with
+order. A request goes to the first registered one that is not near its expiry.
+One whose pull stopped for funding pays last, until a pull it pays for ends whole.
+When none can pay, a request the gateway must pull fails with
 `PAYMENT_REQUIRED`; a blob its cache holds whole still comes, at no cost. The
 gateway keeps keys and capabilities in memory, so after a restart you register
 again. A `dcap1:` token decodes offline with `parse_capability`.
@@ -227,7 +240,7 @@ A publisher backend mints a `dcap1:` token itself: it signs the grant with the
 pool owner's key as EIP-712 typed data
 `Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)`
 under the domain `PaymentPool`, version `1`, the chain id, and the PaymentPool
-as the verifying contract, then packs the terms and the signature with
+as the verifying contract, then packs the grant and the signature with
 `encode_capability`. The example signs with eth-account (`pip install eth-account`;
 the SDK does not depend on it). Its inputs:
 
@@ -285,7 +298,8 @@ then the signature `r‖s‖v` (65), as
 [ADR 003](https://github.com/decdn/decdn/blob/main/adr/003-payments.md) specifies.
 `encode_capability` accepts `v` as 0, 1, 27 or 28 and either `s`, and writes the
 one canonical form: `v` 27 or 28 and a low `s`. `parse_capability`
-accepts that form only, and trims nothing.
+accepts that form only, and trims nothing. A gateway registers the token only
+with its terms, signed by the same key ([Loopback gateway](#loopback-gateway)).
 
 ## Verification
 
@@ -398,7 +412,7 @@ are the deployment the gateway verifies against.
 | `client.manifest(hash_or_uri)`                                                          | A bundle's verified manifest, cached per client                                                                                                                               |
 | `client.site_url(uri)`, `client.namespace_url(ns)`                                      | The site URL of a bundle or entry; the URL a namespace's pointer serves at (`https://<ns>.<host>/`). Neither makes a request                                                  |
 | `client.loopback.delegate()`                                                            | The loopback gateway's pending delegate key: the same address until a capability claims it                                                                                    |
-| `client.loopback.register_capability(capability, scope)`, `.capabilities()`             | Registers a `dcap1:` capability issued to a key the gateway holds, for scope `"any"` or a `NamespaceScope`; lists the capabilities the gateway holds, in registration order, with the `namespaces` of a scoped one |
+| `client.loopback.register_capability(capability, terms)`, `.capabilities()`             | Registers a `dcap1:` capability issued to a key the gateway holds, under its signed `CapabilityTerms`; lists the capabilities the gateway holds, in registration order, with the `hosts` and size limits their terms set |
 | `client.pointer.set(namespace=, root=, seq=, signer=)`                                  | Signs and publishes a namespace pointer on a public gateway                                                                                                                   |
 | `pointer_typed_data`, `pointer_signing_hash`, `sign_pointer`, `recover_pointer_signer`  | The pointer's EIP-712 typed data and signing hash, its signature, and the signer a signature recovers to                                                                      |
 | `parse_uri`, `format_uri`                                                               | Parse and canonically format a `decdn:` URI, following the Rust client's grammar exactly (`BAD_URI` on anything it refuses)                                                   |

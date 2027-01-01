@@ -135,7 +135,7 @@ class Client:
     def manifest(self, hash_or_uri: str | DecdnUri | None = None) -> BundleManifest:
         """Return the bundle manifest a hash or URI names, parsed and verified; cached by hash.
 
-        A URI's namespace goes with the read, so a capability scoped to it can pay.
+        A URI's namespace goes with the read, as the gateway's routing hint.
         """
         blob = self._core.manifest_uri(hash_or_uri)
         hash_ = blob.hash
@@ -316,7 +316,7 @@ class AsyncClient:
     async def manifest(self, hash_or_uri: str | DecdnUri | None = None) -> BundleManifest:
         """Return the bundle manifest a hash or URI names, parsed and verified; cached by hash.
 
-        A URI's namespace goes with the read, so a capability scoped to it can pay. Concurrent reads
+        A URI's namespace goes with the read, as the gateway's routing hint. Concurrent reads
         of one manifest under one namespace share a single request.
         """
         blob = self._core.manifest_uri(hash_or_uri)

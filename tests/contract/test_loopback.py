@@ -10,6 +10,7 @@ own pool, and each flavour registers its own.
 import json
 import re
 from collections.abc import Iterator
+from typing import Any
 
 import httpx
 import pytest
@@ -17,7 +18,9 @@ import pytest
 from decdn.base32 import hash_to_base32
 from decdn.capability import parse_capability
 from decdn.client import ByteRange
+from decdn.errors import DecdnError
 from decdn.hashing import blake3_hex
+from decdn.loopback import CapabilityTerms, RegisteredCapability, Registration
 from tests.contract.fixture import Contract, contract, shipped_after
 from tests.fake_gateway import CROSS_ORIGIN, CROSS_SITE, NO_CAPABILITY, NO_FETCH_SITE
 from tests.support.flavour import FLAVOURS, Driver, rejects
@@ -37,13 +40,24 @@ async def client(contract: Contract, flavour: Driver) -> Driver:
     return await contract.open(flavour)
 
 
+def _terms(answer: Registration | RegisteredCapability) -> tuple[Any, ...]:
+    """The terms an answer of the gateway names."""
+    return (answer.hosts, answer.max_blob_mb, answer.challenge_above_mb)
+
+
+def _signed(terms: CapabilityTerms) -> tuple[Any, ...]:
+    """What the gateway answers for `terms`: `"any"` and an absent limit as `None`."""
+    hosts = None if terms["hosts"] == "any" else tuple(terms["hosts"])
+    return (hosts, terms.get("max_blob_mb"), terms.get("challenge_above_mb"))
+
+
 async def test_refuses_an_unknown_host(contract: Contract, flavour: Driver) -> None:
     r = await contract.fetch(flavour, "http://evil.example/")
     assert r.status_code == 403
 
 
 # No token, a browser-header gate on content, the pending delegate key, capabilities registered
-# with a scope, and payment by the held capabilities in registration order: decdn/decdn's gateway after
+# with signed terms, and payment by the held capabilities in registration order: decdn/decdn's gateway after
 # release 0.3.1. A released gateway up to 0.3.1 wants a token and a page host, so it never collects
 # these tests.
 if shipped_after("0.3.1"):
@@ -65,36 +79,63 @@ if shipped_after("0.3.1"):
         assert again.address == first.address
         assert first.address.lower() == parse_capability(contract.capability(client)).signer.lower()
 
-    async def test_refuses_a_capability_registered_without_a_scope(
-        contract: Contract, flavour: Driver
-    ) -> None:
+    async def test_refuses_a_registration_without_signed_terms(contract: Contract, flavour: Driver) -> None:
         c = contract
-        r = await c.fetch(
-            flavour,
-            f"{c.gateway_url}/_capability",
-            method="PUT",
-            headers={"content-type": "application/json"},
-            content=json.dumps({"capability": c.capability(flavour)}).encode(),
+        capability = c.capability(flavour)
+        terms = c.registration(flavour)["terms"]
+        for body in (
+            {"capability": capability},
+            {"capability": capability, "terms": "any"},
+            {"capability": capability, "terms": {"hosts": "any"}},
+            {"capability": capability, "terms": {**terms, "extra": 1}},
+            {"capability": capability, "terms": terms, "extra": 1},
+        ):
+            r = await c.fetch(
+                flavour,
+                f"{c.gateway_url}/_capability",
+                method="PUT",
+                headers={"content-type": "application/json"},
+                content=json.dumps(body).encode(),
+            )
+            assert r.status_code == 422, body
+            assert r.text.startswith('expected {"capability", "terms"}: '), body
+
+    async def test_refuses_terms_changed_after_they_were_signed(
+        contract: Contract, flavour: Driver, client: Driver
+    ) -> None:
+        if not contract.real:
+            pytest.skip("the fake checks a signature's length alone")
+        registration = contract.registration(flavour)
+        grant = parse_capability(registration["capability"])
+        changes: tuple[dict[str, Any], ...] = (
+            {"hosts": ["changed.example.com"]},
+            {"max_blob_mb": 63},
+            {"challenge_above_mb": 7},
         )
-        assert r.status_code == 422
+        for change in changes:
+            terms: Any = {**registration["terms"], **change}
+            with pytest.raises(DecdnError) as e:
+                await client.loopback_register(registration["capability"], terms)
+            assert e.value.code == "UNPROCESSABLE", change
+            assert e.value.body == "the terms are not signed by the key that signed the capability"
+        assert (await client.loopback_delegate()).address.lower() == grant.signer.lower()
 
     async def test_registers_a_capability_from_each_pool_on_the_one_key(
         contract: Contract, flavour: Driver, client: Driver
     ) -> None:
-        capability = contract.capability(flavour)
-        registered = await client.loopback_register(capability=capability, scope="any")
-        grant = parse_capability(capability)
+        registered = await client.loopback_register(**contract.registration(flavour))
+        grant = parse_capability(contract.capability(flavour))
         assert registered.signer.lower() == grant.signer.lower()
         assert registered.pool.lower() == grant.pool_id.lower()
         assert registered.expiry == grant.expiry
-        assert registered.namespaces is None
+        assert _terms(registered) == _signed(contract.registration(flavour)["terms"])
 
     async def test_lists_the_capabilities_in_registration_order(
         contract: Contract, flavour: Driver, client: Driver
     ) -> None:
         c = contract
         held = await client.loopback_capabilities()
-        grants = [parse_capability(cap) for cap in c.capabilities[: len(FLAVOURS)]]
+        grants = [parse_capability(e["capability"]) for e in c.capabilities[: len(FLAVOURS)]]
         wanted = [(g.signer.lower(), g.pool_id.lower()) for g in grants]
         # Every flavour registered its own, in flavour order, before any flavour lists them.
         mine = FLAVOURS.index(flavour.name)
@@ -108,13 +149,12 @@ if shipped_after("0.3.1"):
             grants[mine].expiry,
             False,
         )
+        assert _terms(entry) == _signed(c.registration(flavour)["terms"])
 
     async def test_refuses_a_second_capability_from_one_pool_on_one_key(
         contract: Contract, flavour: Driver, client: Driver
     ) -> None:
-        await rejects(
-            client.loopback_register(capability=contract.capability(flavour), scope="any"), "CONFLICT"
-        )
+        await rejects(client.loopback_register(**contract.registration(flavour)), "CONFLICT")
 
     async def test_creates_a_fresh_pending_key_once_a_capability_claims_it(
         contract: Contract, flavour: Driver, client: Driver

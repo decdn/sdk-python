@@ -31,10 +31,9 @@ EXPECTED = [
     "create_blake3",
     # loopback
     "AsyncLoopbackApi",
-    "CapabilityScope",
+    "CapabilityTerms",
     "Delegate",
     "LoopbackApi",
-    "NamespaceScope",
     "RegisteredCapability",
     "Registration",
     # manifest

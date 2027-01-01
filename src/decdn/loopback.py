@@ -2,14 +2,14 @@
 (https://github.com/decdn/decdn/blob/main/crates/cli/src/commands/gateway.rs):
 
 `GET /_delegate` returns the gateway's pending delegate key, `PUT /_capability` registers a `dcap1:`
-capability issued to a key the gateway holds, with the scope of content it pays for,
+capability issued to a key the gateway holds, with the signed terms it pays under,
 `GET /_capability` lists the registered ones in registration order. Keys and
 capabilities live in the gateway's memory: a restart drops every one.
 """
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from decdn._http import bool_field, read_json, text_field, u64_field
 from decdn.errors import DecdnError
@@ -18,28 +18,23 @@ if TYPE_CHECKING:
     from decdn.client import AsyncClient, Client
 
 
-@dataclass(frozen=True)
-class NamespaceScope:
-    """A capability scope that pays only for content of `namespaces`.
+class CapabilityTerms(TypedDict):
+    """The signed terms of a capability: the requests it pays for.
 
-    The pool's on-chain owner signs EIP-712 `CapabilityScope(address signer,bytes32 poolId,
-    uint256[] namespaces)` (domain `decdn-capability-scope`, version `1`, the chain id, and the
-    PaymentPool as the verifying contract), with the capability's `signer` and `poolId`
-    (https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#scope). The SDK sends
-    `signature` as given; the gateway checks it.
+    `decdn pool assign` prints them as the `terms` of the body `PUT /_capability` takes
+    (https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#capabilities). The SDK sends
+    them as given; the gateway checks `signature`. An absent limit is a different term from any
+    value, 0 included.
     """
 
-    # Namespace ids (u64), at least one; a list given here is kept as a tuple.
-    namespaces: tuple[int, ...]
-    # The owner's 65-byte signature, `0x` hex.
+    # `"any"`, or 1 to 16 lowercase DNS names of two labels or more, with no port.
+    hosts: Literal["any"] | list[str]
+    # The MiB of the largest object the capability pays for, at least 1.
+    max_blob_mb: NotRequired[int]
+    # The MiB above which it pays only for a client that passed the gateway's challenge.
+    challenge_above_mb: NotRequired[int]
+    # The 65-byte EIP-712 signature by the key that signed the capability, `0x` hex.
     signature: str
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "namespaces", tuple(self.namespaces))
-
-
-CapabilityScope = Literal["any"] | NamespaceScope
-"""What a capability pays for: `"any"` content, or only the content of a `NamespaceScope`."""
 
 
 @dataclass(frozen=True)
@@ -57,8 +52,11 @@ class Registration:
     pool: str
     # Unix-seconds expiry.
     expiry: int
-    # The namespaces a namespace-scoped capability pays for; `None` for scope `"any"`.
-    namespaces: tuple[int, ...] | None = None
+    # The hosts its terms name; `None` when they name `"any"`.
+    hosts: tuple[str, ...] | None = None
+    # The size limits its terms set, in MiB; `None` for one they do not set.
+    max_blob_mb: int | None = None
+    challenge_above_mb: int | None = None
 
 
 @dataclass(frozen=True)
@@ -71,10 +69,14 @@ class RegisteredCapability:
     cap: int
     # Unix-seconds expiry.
     expiry: int
-    # Whether a pull stopped for funding on it; the gateway pays with it no more.
+    # False in each entry: the gateway drops a capability that the chain shows cannot pay. One
+    # whose pull stopped for funding can stay listed.
     spent: bool
-    # The namespaces a namespace-scoped capability pays for; `None` for scope `"any"`.
-    namespaces: tuple[int, ...] | None = None
+    # The hosts its terms name; `None` when they name `"any"`.
+    hosts: tuple[str, ...] | None = None
+    # The size limits its terms set, in MiB; `None` for one they do not set.
+    max_blob_mb: int | None = None
+    challenge_above_mb: int | None = None
 
 
 def _check(context: str) -> None:
@@ -90,22 +92,20 @@ def _headers(has_body: bool) -> dict[str, str]:
     return {"content-type": "application/json"} if has_body else {}
 
 
-def _registration_body(capability: str, scope: CapabilityScope) -> bytes:
-    wire: str | dict[str, Any] = (
-        scope
-        if isinstance(scope, str)
-        else {"namespaces": list(scope.namespaces), "signature": scope.signature}
-    )
-    return json.dumps({"capability": capability, "scope": wire}).encode()
+def _registration_body(capability: str, terms: CapabilityTerms) -> bytes:
+    return json.dumps({"capability": capability, "terms": terms}).encode()
 
 
-def _namespaces(value: Any) -> tuple[int, ...] | None:
-    """A listing's `namespaces`: absent (`None`) for scope `"any"`, else a list of u64s."""
-    if value is None:
-        return None
-    if not isinstance(value, list):
-        raise TypeError(f"namespaces is not a list: {value!r}")
-    return tuple(u64_field(n, "a namespace") for n in value)
+def _terms(answer: Any) -> dict[str, Any]:
+    """The `hosts` and the limits an answer carries: absent is `None`."""
+    hosts = answer.get("hosts")
+    if hosts is not None and not isinstance(hosts, list):
+        raise TypeError(f"hosts is not a list: {hosts!r}")
+    limits = {k: answer.get(k) for k in ("max_blob_mb", "challenge_above_mb")}
+    return {
+        "hosts": None if hosts is None else tuple(text_field(h, "a host") for h in hosts),
+        **{k: None if v is None else u64_field(v, k) for k, v in limits.items()},
+    }
 
 
 def _delegate(data: bytes) -> Delegate:
@@ -120,7 +120,7 @@ def _registration(data: bytes) -> Registration:
             signer=text_field(p["signer"], "signer"),
             pool=text_field(p["pool"], "pool"),
             expiry=u64_field(p["expiry"], "expiry"),
-            namespaces=_namespaces(p.get("namespaces")),
+            **_terms(p),
         ),
     )
 
@@ -136,7 +136,7 @@ def _capabilities(data: bytes) -> list[RegisteredCapability]:
                 cap=u64_field(i["cap"], "cap"),
                 expiry=u64_field(i["expiry"], "expiry"),
                 spent=bool_field(i["spent"], "spent"),
-                namespaces=_namespaces(i.get("namespaces")),
+                **_terms(i),
             )
             for i in items
         ]
@@ -167,22 +167,20 @@ class LoopbackApi:
         """
         return _delegate(self._call("GET", "/_delegate"))
 
-    def register_capability(self, capability: str, scope: CapabilityScope) -> Registration:
-        """Register `capability`, a `dcap1:` issued to a key the gateway holds, to pay for `scope`.
+    def register_capability(self, capability: str, terms: CapabilityTerms) -> Registration:
+        """Register `capability`, a `dcap1:` issued to a key the gateway holds, under its signed `terms`.
 
-        `scope` is `"any"` (any content) or a `NamespaceScope` the pool's owner signed (only the
-        content of its namespaces). A key holds one capability per pool: a key the gateway does
-        not hold, or a second capability from the same pool on one key, raises `CONFLICT`. A
-        malformed scope, or a scope signature that does not recover the pool's owner, raises
-        `UNPROCESSABLE`.
+        A key holds one capability per pool: a key the gateway does not hold, or a second capability
+        from the same pool on one key, raises `CONFLICT`. Malformed terms, or terms that the key that
+        signed the capability did not sign, raise `UNPROCESSABLE`.
         """
-        return _registration(self._call("PUT", "/_capability", _registration_body(capability, scope)))
+        return _registration(self._call("PUT", "/_capability", _registration_body(capability, terms)))
 
     def capabilities(self) -> list[RegisteredCapability]:
         """Return the capabilities the gateway holds, in registration order.
 
-        A request is paid by the first usable one scoped to the namespace it names, else by the
-        first usable `"any"` one.
+        A request is paid by the first one that can pay, whatever hosts its terms name. One
+        whose pull stopped for funding pays last, until a pull it pays for ends whole.
         """
         return _capabilities(self._call("GET", "/_capability"))
 
@@ -206,9 +204,9 @@ class AsyncLoopbackApi:
         """Return the gateway's pending delegate key: `LoopbackApi`'s."""
         return _delegate(await self._call("GET", "/_delegate"))
 
-    async def register_capability(self, capability: str, scope: CapabilityScope) -> Registration:
-        """Register `capability` to pay for `scope`: `LoopbackApi`'s."""
-        return _registration(await self._call("PUT", "/_capability", _registration_body(capability, scope)))
+    async def register_capability(self, capability: str, terms: CapabilityTerms) -> Registration:
+        """Register `capability` under its signed `terms`: `LoopbackApi`'s."""
+        return _registration(await self._call("PUT", "/_capability", _registration_body(capability, terms)))
 
     async def capabilities(self) -> list[RegisteredCapability]:
         """Return the capabilities the gateway holds, in registration order: `LoopbackApi`'s."""

@@ -214,8 +214,8 @@ class Core:
     def manifest_uri(self, hash_or_uri: str | DecdnUri | None) -> DecdnUri:
         """Return the blob a manifest call reads: the manifest's hash, with the URI's namespace.
 
-        A loopback gateway pays for a pull with a capability scoped to the request's namespace, so
-        the manifest of a namespaced URI is read under that namespace too.
+        The namespace is the gateway's routing hint for a pull, so the manifest of a namespaced URI
+        is read under it too.
         """
         if hash_or_uri is None:
             raise config("manifest needs a hash outside a site page")
